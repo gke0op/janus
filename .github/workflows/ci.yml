@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install & verify Zig 0.17.0 (aarch64-macos)
+        run: |
+          ZIG_URL="https://ziglang.org/download/0.17.0/zig-aarch64-macos-0.17.0.tar.xz"
+          ZIG_SHA="b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a"
+          curl -fsSL "$ZIG_URL" -o /tmp/zig.tar.xz
+          echo "$ZIG_SHA  /tmp/zig.tar.xz" | shasum -a 256 -c -
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-aarch64-macos-0.17.0" >> "$GITHUB_PATH"
+          /tmp/zig-aarch64-macos-0.17.0/zig version
+
+      - name: Run unit tests (Debug & ReleaseSafe)
+        run: |
+          zig build test --summary all
+          zig build test --release=safe --summary all
+
+      - name: Build release binary (aarch64-macos) & smoke check
+        run: |
+          zig build --release=safe
+          mkdir -p dist
+          cp zig-out/bin/janus dist/janus-aarch64-macos
+          ./dist/janus-aarch64-macos --version
+          ./dist/janus-aarch64-macos --help
+          (cd dist && shasum -a 256 janus-aarch64-macos > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: janus-aarch64-macos
+          path: |
+            dist/janus-aarch64-macos
+            dist/SHA256SUMS.txt
+          if-no-files-found: error

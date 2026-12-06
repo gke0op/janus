@@ -1,0 +1,13 @@
+.zig-cache/
+zig-out/
+.toolchain/
+dist/
+models/
+*.jns
+*.jns.syskv
+*.sabaq
+*.sabaq.syskv
+*.gguf
+*.safetensors
+*.bin
+.DS_Store

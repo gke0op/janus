@@ -1,0 +1,14 @@
+.{
+    .name = .janus,
+    .version = "0.1.0",
+    .fingerprint = 0x4f374388d852bd44,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "shaders",
+        "LICENSE",
+        "README.md",
+    },
+}
