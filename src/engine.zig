@@ -1772,7 +1772,7 @@ pub const Qwen35MetalEngine = struct {
         errdefer ctx.deinit();
         const msl_z = try alloc.dupeSentinel(u8, QWEN35_MSL, 0);
         defer alloc.free(msl_z);
-        const lib = try ctx.compileLibrary(msl_z, mtl.MSL_4_0, null);
+        const lib = try ctx.compileLibrary(msl_z, mtl.MSL_3_1, null);
         errdefer mtl.release(lib);
 
         var p_rmsnorm = try ctx.createPipeline(lib, "k_q35_rmsnorm");
