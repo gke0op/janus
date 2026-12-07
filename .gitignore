@@ -5,8 +5,8 @@ dist/
 models/
 *.jns
 *.jns.syskv
-*.sabaq
-*.sabaq.syskv
+*.jnsm
+*.jnsm.syskv
 *.gguf
 *.safetensors
 *.bin

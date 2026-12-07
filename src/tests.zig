@@ -18,6 +18,7 @@ const safetensors = @import("safetensors.zig");
 const http_sse = @import("http_sse.zig");
 const telemetry = @import("telemetry.zig");
 const engine = @import("engine.zig");
+const mtp = @import("mtp.zig");
 
 test "quantization pack/unpack roundtrips and FWHT-64 involution" {
     const alloc = std.testing.allocator;
@@ -137,6 +138,41 @@ test "27B streaming container layout, KV/GDN state bounds, and 8 GB budget invar
     try std.testing.expectError(error.InvalidPackLayout, engine.Qwen35Header.decode(&bad_layout));
 }
 
+test "JNMT0001 MTP header layout, 8 GB budget invariants, and tamper rejection" {
+    const cfg = engine.Qwen35Config{}; // 27B D=5120, F=17408, Q=6144, KV=1024
+    const codecs = try mtp.MtpCodecSpec.fromPreset("q4_had");
+    var hdr = try mtp.MtpHeader.buildLayout(cfg, codecs);
+    hdr.packed_mask = mtp.MTP_COMPLETE_MASK;
+    try std.testing.expect(hdr.isComplete());
+    try std.testing.expectEqual(@as(usize, 15), hdr.packedCount());
+
+    // 424.7M MTP params at Q4_HAD -> ~228 MiB payload (~4.50 bpw), fitting easily inside 8 GB budget!
+    const mib = @as(f64, @floatFromInt(hdr.total_file_bytes)) / (1024.0 * 1024.0);
+    try std.testing.expect(mib > 215.0 and mib < 245.0);
+    const bpw = hdr.effectiveBpw();
+    try std.testing.expect(bpw > 4.35 and bpw < 4.65);
+
+    // 1-layer FP16 KV cache (ctx=2048) is only 8.0 MiB!
+    const kv_mib = @as(f64, @floatFromInt(@as(u64, 2) * 2048 * cfg.kvDim() * 2)) / (1024.0 * 1024.0);
+    try std.testing.expectApproxEqAbs(@as(f64, 8.0), kv_mib, 0.01);
+
+    // Header roundtrip & tamper rejection.
+    var raw: [mtp.MTP_HEADER_SIZE]u8 = undefined;
+    hdr.encode(&raw);
+    const dec = try mtp.MtpHeader.decode(&raw);
+    try std.testing.expectEqual(hdr.payload_bytes, dec.payload_bytes);
+    try std.testing.expectEqual(hdr.total_file_bytes, dec.total_file_bytes);
+    try std.testing.expectEqual(hdr.packed_mask, dec.packed_mask);
+
+    var bad_magic = raw;
+    bad_magic[0] ^= 0xFF;
+    try std.testing.expectError(error.InvalidMtpMagic, mtp.MtpHeader.decode(&bad_magic));
+
+    var bad_layout = raw;
+    bad_layout[60] ^= 0x10; // tamper payload_bytes
+    try std.testing.expectError(error.InvalidMtpLayout, mtp.MtpHeader.decode(&bad_layout));
+}
+
 test "import module unit tests" {
     _ = tree_spec;
     _ = codec;
@@ -144,4 +180,5 @@ test "import module unit tests" {
     _ = safetensors;
     _ = http_sse;
     _ = telemetry;
+    _ = mtp;
 }

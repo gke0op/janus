@@ -26,7 +26,7 @@
 const std = @import("std");
 
 pub const MAX_PREFILL_BATCH: usize = 128;
-pub const MAX_DRAFT_WAVE: usize = 8;
+pub const MAX_DRAFT_WAVE: usize = 16;
 pub const LOGITS_TOPK: usize = 32;
 pub const MAX_NODE_CHILDREN: usize = 8;
 
@@ -412,7 +412,7 @@ test "QWEN35-TREESPEC-PROPERTY: tight <= 6 heavy-light stack bound + bytecode st
                 par_buf[s] = @intCast(rand.uintLessThan(usize, s));
             }
         }
-        const W: usize = 1 + rand.uintLessThan(usize, MAX_DRAFT_WAVE);
+        const W: usize = 1 + rand.uintLessThan(usize, @min(MAX_DRAFT_WAVE, total));
         var wave_slots: [MAX_DRAFT_WAVE]u8 = undefined;
         var used: [MAX_PREFILL_BATCH]bool = @splat(false);
         var wi: usize = 0;

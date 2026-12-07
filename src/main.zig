@@ -9,10 +9,11 @@
 //   init        --config <config.json> --out <file.jns> [--preset q2_attn_q3]
 //   pack-shard  --pack <file.jns> --shard <shard.safetensors>
 //   pack        --model <dir> --out <file.jns> [--preset q2_attn_q3]
-//   bench       [--pack <file.jns>] [--draft <drafter.jns>] [--tokenizer <tok.json>]
-//   spec-bench  --draft <drafter.jns> [--pack <file.jns>] [--max-tokens 128]
-//   chat        [--pack <file.jns>] [--draft <drafter.jns>] [--tokenizer <tok.json>]
-//   serve       [--pack <file.jns>] [--draft <drafter.jns>] [--host 127.0.0.1] [--port 8081]
+//   pack-mtp    --config <config.json> --shard <shard.safetensors> --out <file.jnsm> [--preset q4_had]
+//   bench       [--pack <file.jns>] [--mtp <head.jnsm>] [--draft <drafter.jns>] [--tokenizer <tok.json>]
+//   spec-bench  [--mtp <head.jnsm>] [--draft <drafter.jns>] [--pack <file.jns>] [--max-tokens 128]
+//   chat        [--pack <file.jns>] [--mtp <head.jnsm>] [--draft <drafter.jns>] [--tokenizer <tok.json>]
+//   serve       [--pack <file.jns>] [--mtp <head.jnsm>] [--draft <drafter.jns>] [--host 127.0.0.1] [--port 8081]
 // ============================================================================
 
 const std = @import("std");
@@ -20,9 +21,10 @@ const hftok = @import("tokenizer.zig");
 const roster = @import("codec.zig");
 const serve = @import("http_sse.zig");
 const q35 = @import("engine.zig");
+const mtp_mod = @import("mtp.zig");
 const telemetry = @import("telemetry.zig");
 
-const VERSION: []const u8 = "0.1.0";
+const VERSION: []const u8 = "0.2.0";
 
 const SO_NOSIGPIPE_DARWIN: c_int = 0x1022;
 
@@ -86,6 +88,9 @@ fn isStopToken(cfg: q35.Qwen35Config, tok: u32) bool {
 
 const SpecCliOpts = struct {
     draft_path: ?[]const u8 = null,
+    mtp_path: ?[]const u8 = null,
+    mtp_wave: usize = 16,
+    mtp_pos_off: u32 = 0,
     draft_k: usize = 32,
     draft_min_prob: f32 = 0.04,
     tree_branches: usize = 6,
@@ -104,7 +109,9 @@ const SpecCliOpts = struct {
 
     fn targetEngineOpts(self: SpecCliOpts) q35.EngineOpts {
         return .{
-            .max_batch = if (self.draft_path != null) @max(self.maxSpecB(), 64) else q35.MAX_PREFILL_BATCH,
+            // Decouple prefill batch (`128`) from speculative verify scratch (`maxSpecB <= 64`)
+            // so cold prompts sweep in 1 NVMe pass instead of 2 while adding only ~37 MiB!
+            .max_batch = q35.MAX_PREFILL_BATCH,
             .stream_lm_head = self.stream_lm_head,
         };
     }
@@ -381,6 +388,19 @@ fn runBench(
         spec_sess = try q35.SpeculativeSession.init(&eng, &draft_eng.?, spec_opts.maxSpecB());
     }
 
+    var mtp_head: ?mtp_mod.MtpHead = null;
+    defer if (mtp_head) |*mh| mh.deinit();
+    var mtp_sess: ?mtp_mod.MtpSpeculativeSession = null;
+    if (spec_opts.mtp_path) |mp| {
+        mtp_head = try mtp_mod.MtpHead.open(alloc, &eng, mp, spec_opts.maxSpecB());
+        mtp_head.?.rope_pos_offset = spec_opts.mtp_pos_off;
+        if (spec_sess) |*ss| {
+            ss.attachMtpAnchor(mtp_head.?.asAnchor());
+        } else {
+            mtp_sess = try mtp_mod.MtpSpeculativeSession.init(&eng, &mtp_head.?, spec_opts.maxSpecB(), spec_opts.mtp_wave);
+        }
+    }
+
     const target_disk_gib = @as(f64, @floatFromInt(eng.hdr.total_file_bytes)) / (1024.0 * 1024.0 * 1024.0);
     outPrint(
         "[janus] Hardware : {s} ({s}) | {d:.1} GiB Unified RAM | macOS {s}\n" ++
@@ -392,6 +412,7 @@ fn runBench(
             eng.num_resident, eng.hdr.cfg.num_layers, eng.state_mib, max_seq,
         },
     );
+    const aux_gpu_bench = (if (draft_eng) |de| de.totalGpuMib() else 0.0) + (if (mtp_head) |mh| mh.gpu_mib else 0.0);
     if (draft_eng) |*de| {
         const draft_disk_gib = @as(f64, @floatFromInt(de.hdr.total_file_bytes)) / (1024.0 * 1024.0 * 1024.0);
         outPrint(
@@ -399,7 +420,18 @@ fn runBench(
             .{
                 pathBasename(spec_opts.draft_path.?), de.hdr.effectiveBpw(), draft_disk_gib,
                 de.totalGpuMib(), de.num_resident, de.hdr.cfg.num_layers,
-                eng.totalGpuMib() + de.totalGpuMib(), spec_opts.tree_branches, spec_opts.tree_budget, spec_opts.draft_k,
+                eng.totalGpuMib() + aux_gpu_bench, spec_opts.tree_branches, spec_opts.tree_budget, spec_opts.draft_k,
+            },
+        );
+    }
+    if (mtp_head) |*mh| {
+        const mtp_disk_mib = @as(f64, @floatFromInt(mh.hdr.total_file_bytes)) / (1024.0 * 1024.0);
+        outPrint(
+            "[janus] MTP Head : {s} ({d:.2} bpw, {d:.1} MiB on disk) | GPU={d:.1} MiB ({s}) | Combined GPU={d:.1} MiB | branches={d}, budget={d}, K={d}\n",
+            .{
+                pathBasename(spec_opts.mtp_path.?), mh.hdr.effectiveBpw(), mtp_disk_mib,
+                mh.gpu_mib, if (spec_sess != null) "Dual-Stage Anchor d1/d2 + 24L Drafter" else "1L Full-Attn, shared lm_head",
+                eng.totalGpuMib() + aux_gpu_bench, spec_opts.tree_branches, spec_opts.tree_budget, spec_opts.draft_k,
             },
         );
     }
@@ -442,40 +474,85 @@ fn runBench(
         const sys_ids = try tok.encode(alloc, sys_txt, null);
         defer alloc.free(sys_ids);
         if (sys_ids.len > 0 and prompt_ids.len > sys_ids.len and std.mem.eql(u32, prompt_ids[0..sys_ids.len], sys_ids)) {
-            const loaded = try eng.loadPrefixState(snap_p, sys_ids);
-            if (loaded.hit) {
-                pf_start = sys_ids.len;
-                outPrint("[janus] Restored JNKV0001 system state ({d} tok, {d:.1} MiB in {d:.1}ms)\n", .{
-                    loaded.tokens, @as(f64, @floatFromInt(loaded.bytes)) / (1024.0 * 1024.0), loaded.elapsed_s * 1000.0,
-                });
-            } else {
-                _ = try eng.prefillTokens(sys_ids, false);
-                const sv = eng.savePrefixState(snap_p, sys_ids) catch |err| blk: {
-                    errPrint("[janus] syskv save warn: {s}\n", .{@errorName(err)});
-                    break :blk q35.PrefixSnapResult{};
-                };
-                if (sv.hit) {
-                    outPrint("[janus] Saved JNKV0001 system state ({d} tok, {d:.1} MiB in {d:.1}ms)\n", .{
-                        sv.tokens, @as(f64, @floatFromInt(sv.bytes)) / (1024.0 * 1024.0), sv.elapsed_s * 1000.0,
+            if (mtp_head) |*mh| {
+                const mtp_snap_p = try std.fmt.allocPrint(alloc, "{s}.syskv", .{spec_opts.mtp_path.?});
+                defer alloc.free(mtp_snap_p);
+                const loaded_t = try eng.loadPrefixState(snap_p, sys_ids);
+                const loaded_m = if (loaded_t.hit) try mh.loadPrefixState(mtp_snap_p, sys_ids) else q35.PrefixSnapResult{};
+                if (loaded_t.hit and loaded_m.hit) {
+                    pf_start = sys_ids.len;
+                    outPrint("[janus] Restored JNKV0001 + JNMS0001 system state ({d} tok, {d:.1} MiB in {d:.1}ms)\n", .{
+                        loaded_t.tokens, @as(f64, @floatFromInt(loaded_t.bytes + loaded_m.bytes)) / (1024.0 * 1024.0), (loaded_t.elapsed_s + loaded_m.elapsed_s) * 1000.0,
                     });
+                } else {
+                    if (spec_sess) |*ss| {
+                        ss.resetState();
+                        _ = try ss.prefill(sys_ids, false);
+                    } else {
+                        mtp_sess.?.resetState();
+                        _ = try mtp_sess.?.prefill(alloc, sys_ids, false);
+                    }
+                    const sv_t = eng.savePrefixState(snap_p, sys_ids) catch |err| blk: {
+                        errPrint("[janus] syskv save warn: {s}\n", .{@errorName(err)});
+                        break :blk q35.PrefixSnapResult{};
+                    };
+                    const sv_m = mh.savePrefixState(mtp_snap_p, sys_ids) catch |err| blk: {
+                        errPrint("[janus] mtp syskv save warn: {s}\n", .{@errorName(err)});
+                        break :blk q35.PrefixSnapResult{};
+                    };
+                    if (sv_t.hit and sv_m.hit) {
+                        outPrint("[janus] Saved JNKV0001 + JNMS0001 system state ({d} tok, {d:.1} MiB in {d:.1}ms)\n", .{
+                            sv_t.tokens, @as(f64, @floatFromInt(sv_t.bytes + sv_m.bytes)) / (1024.0 * 1024.0), (sv_t.elapsed_s + sv_m.elapsed_s) * 1000.0,
+                        });
+                    }
+                    pf_start = sys_ids.len;
                 }
-                pf_start = sys_ids.len;
+            } else {
+                const loaded = try eng.loadPrefixState(snap_p, sys_ids);
+                if (loaded.hit) {
+                    pf_start = sys_ids.len;
+                    outPrint("[janus] Restored JNKV0001 system state ({d} tok, {d:.1} MiB in {d:.1}ms)\n", .{
+                        loaded.tokens, @as(f64, @floatFromInt(loaded.bytes)) / (1024.0 * 1024.0), loaded.elapsed_s * 1000.0,
+                    });
+                } else {
+                    _ = try eng.prefillTokens(sys_ids, false);
+                    const sv = eng.savePrefixState(snap_p, sys_ids) catch |err| blk: {
+                        errPrint("[janus] syskv save warn: {s}\n", .{@errorName(err)});
+                        break :blk q35.PrefixSnapResult{};
+                    };
+                    if (sv.hit) {
+                        outPrint("[janus] Saved JNKV0001 system state ({d} tok, {d:.1} MiB in {d:.1}ms)\n", .{
+                            sv.tokens, @as(f64, @floatFromInt(sv.bytes)) / (1024.0 * 1024.0), sv.elapsed_s * 1000.0,
+                        });
+                    }
+                    pf_start = sys_ids.len;
+                }
             }
         }
     }
 
-    if (draft_eng) |*de| {
-        de.resetState();
-        _ = try de.prefillTokens(prompt_ids, false);
-    }
-    var logits = try eng.prefillTokens(prompt_ids[pf_start..], true);
+    var logits = if (spec_sess) |*ss| blk: {
+        if (pf_start > 0) {
+            // Draft needs prefix [0..pf_start) synced (in case loaded from target snapshot), then ss.prefill handles [pf_start..]!
+            if (draft_eng) |*de| {
+                if (de.cur_pos != pf_start) {
+                    de.resetState();
+                    _ = try de.prefillTokens(prompt_ids[0..pf_start], false);
+                }
+            }
+        }
+        break :blk try ss.prefill(prompt_ids[pf_start..], true);
+    } else if (mtp_sess) |*ms|
+        try ms.prefill(alloc, prompt_ids[pf_start..], true)
+    else
+        try eng.prefillTokens(prompt_ids[pf_start..], true);
     const pf_s = @as(f64, @floatFromInt(roster.monotonicNs() -| t_pf0)) / 1.0e9;
     const ttft_ms = pf_s * 1000.0;
     const pf_toks = prompt_ids.len - pf_start;
     const pf_nvme_gib = @as(f64, @floatFromInt(eng.bytes_read)) / (1024.0 * 1024.0 * 1024.0);
     eng.resetStats();
 
-    if (spec_sess) |*sess| {
+    if (spec_sess != null or mtp_sess != null) {
         const PrintCtx = struct {
             alloc: std.mem.Allocator,
             tok: *hftok.HfTokenizer,
@@ -504,7 +581,10 @@ fn runBench(
         if (pctx.in_think) outPrint("\x1b[2m[thinking] ", .{});
 
         const t_dec0 = roster.monotonicNs();
-        const sr = try sess.generateFromLogits(alloc, logits, max_tokens, spec_opts.toSpecConfig(temp, seed), &pctx, PrintCtx.cb);
+        const sr = if (mtp_sess) |*ms|
+            try ms.generateFromLogits(alloc, logits, max_tokens, spec_opts.toSpecConfig(temp, seed), &pctx, PrintCtx.cb)
+        else
+            try spec_sess.?.generateFromLogits(alloc, logits, max_tokens, spec_opts.toSpecConfig(temp, seed), &pctx, PrintCtx.cb);
         if (pctx.in_think) outPrint("\x1b[0m", .{});
 
         const dec_s = @as(f64, @floatFromInt(roster.monotonicNs() -| t_dec0)) / 1.0e9;
@@ -516,13 +596,14 @@ fn runBench(
         outPrint(
             "\n---\n" ++
                 "[janus] Prefill  : {d}/{d} toks in {d:.2}s ({d:.2} tok/s) | TTFT: {d:.1} ms | NVMe: {d:.2} GiB\n" ++
-                "[janus] Decode   : {d} toks in {d:.2}s ({d:.2} tok/s | sweeps={d}, mean={d:.2} tok/sweep, accept={d:.1}% [{d}/{d}], draft={d:.2}s, verify={d:.2}s [io={d:.2}s, gpu={d:.2}s], rollback={d:.1}ms)\n" ++
+                "[janus] Decode   : {d} toks in {d:.2}s ({d:.2} tok/s | sweeps={d}, mean={d:.2} tok/sweep, accept={d:.1}% [{d}/{d}], waves={d}, d1_top1={d}/{d}, d1_tree={d}/{d}, draft={d:.2}s, verify={d:.2}s [io={d:.2}s, gpu={d:.2}s], rollback={d:.1}ms)\n" ++
                 "[janus] Memory   : Peak RSS {d:.1} MiB | Physical Footprint {d:.1} MiB | Swaps {d}\n" ++
                 "[janus] SSD I/O  : {d:.2} GB/s effective read | {d:.2} GiB/tok streamed\n",
             .{
                 pf_toks, prompt_ids.len, pf_s, @as(f64, @floatFromInt(pf_toks)) / @max(pf_s, 1.0e-6), ttft_ms, pf_nvme_gib,
                 sr.emitted, dec_s, dec_tps, sr.stats.sweeps, sr.stats.meanEmittedPerSweep(),
                 sr.stats.acceptRate() * 100.0, sr.stats.total_accepted, sr.stats.total_drafted,
+                sr.stats.draft_waves, sr.stats.depth1_top1_hits, sr.stats.sweeps, sr.stats.depth1_tree_hits, sr.stats.sweeps,
                 @as(f64, @floatFromInt(sr.stats.draft_ns)) / 1.0e9,
                 @as(f64, @floatFromInt(sr.stats.verify_ns)) / 1.0e9,
                 dec_io_s,
@@ -620,33 +701,74 @@ fn runSpecBench(
     seed: u64,
     spec_opts: SpecCliOpts,
 ) !void {
-    const dp = spec_opts.draft_path orelse {
-        errPrint("spec-bench requires --draft <drafter.jns>\n", .{});
+    if (spec_opts.draft_path == null and spec_opts.mtp_path == null) {
+        errPrint("spec-bench requires --mtp <head.jnsm> or --draft <drafter.jns>\n", .{});
         return error.InvalidArguments;
-    };
+    }
     const hw = telemetry.queryHardware();
     var tok = try hftok.HfTokenizer.loadFromFile(alloc, tok_path);
     defer tok.deinit();
 
     var eng = try q35.Qwen35MetalEngine.openWithOpts(alloc, pack_path, gpu_mib, max_seq, spec_opts.targetEngineOpts());
     defer eng.deinit();
-    var draft = try q35.Qwen35MetalEngine.openWithOpts(alloc, dp, spec_opts.draft_gpu_mib, max_seq, spec_opts.draftEngineOpts());
-    defer draft.deinit();
-    var sess = try q35.SpeculativeSession.init(&eng, &draft, spec_opts.maxSpecB());
+
+    var draft_eng: ?q35.Qwen35MetalEngine = null;
+    defer if (draft_eng) |*de| de.deinit();
+    var spec_sess: ?q35.SpeculativeSession = null;
+    if (spec_opts.draft_path) |dp| {
+        draft_eng = try q35.Qwen35MetalEngine.openWithOpts(alloc, dp, spec_opts.draft_gpu_mib, max_seq, spec_opts.draftEngineOpts());
+        spec_sess = try q35.SpeculativeSession.init(&eng, &draft_eng.?, spec_opts.maxSpecB());
+    }
+
+    var mtp_head: ?mtp_mod.MtpHead = null;
+    defer if (mtp_head) |*mh| mh.deinit();
+    var mtp_sess: ?mtp_mod.MtpSpeculativeSession = null;
+    if (spec_opts.mtp_path) |mp| {
+        mtp_head = try mtp_mod.MtpHead.open(alloc, &eng, mp, spec_opts.maxSpecB());
+        mtp_head.?.rope_pos_offset = spec_opts.mtp_pos_off;
+        if (spec_sess) |*ss| {
+            ss.attachMtpAnchor(mtp_head.?.asAnchor());
+        } else {
+            mtp_sess = try mtp_mod.MtpSpeculativeSession.init(&eng, &mtp_head.?, spec_opts.maxSpecB(), spec_opts.mtp_wave);
+        }
+    }
 
     const target_disk_gib = @as(f64, @floatFromInt(eng.hdr.total_file_bytes)) / (1024.0 * 1024.0 * 1024.0);
-    const draft_disk_gib = @as(f64, @floatFromInt(draft.hdr.total_file_bytes)) / (1024.0 * 1024.0 * 1024.0);
+    const aux_gpu_sb = (if (draft_eng) |de| de.totalGpuMib() else 0.0) + (if (mtp_head) |mh| mh.gpu_mib else 0.0);
     outPrint(
         "\n=== JANUS 27B 4-DOMAIN SPECULATIVE BENCHMARK ===\n" ++
             "Hardware : {s} ({s}) | {d:.1} GiB Unified RAM | macOS {s}\n" ++
-            "Target   : {s} ({d:.2} bpw, {d:.2} GiB disk, {d}/{d}L res, stream_lm={}, {d:.1} MiB GPU)\n" ++
-            "Drafter  : {s} ({d:.2} bpw, {d:.2} GiB disk, {d}/{d}L res, {d:.1} MiB GPU) | Combined GPU={d:.1} MiB\n" ++
-            "Config   : K={d}, branches={d} (fork_p={d:.2}, budget={d}), min_p={d:.2}, temp={d:.2}, tol={d:.2}, max_tokens={d}\n\n",
+            "Target   : {s} ({d:.2} bpw, {d:.2} GiB disk, {d}/{d}L res, stream_lm={}, {d:.1} MiB GPU)\n",
         .{
             hw.chip(), hw.model(), hw.ramGiB(), hw.osVersion(),
             pathBasename(pack_path), eng.hdr.effectiveBpw(), target_disk_gib, eng.num_resident, eng.hdr.cfg.num_layers, eng.stream_lm_head, eng.totalGpuMib(),
-            pathBasename(dp), draft.hdr.effectiveBpw(), draft_disk_gib, draft.num_resident, draft.hdr.cfg.num_layers, draft.totalGpuMib(),
-            eng.totalGpuMib() + draft.totalGpuMib(), spec_opts.draft_k, spec_opts.tree_branches, spec_opts.fork_prob, spec_opts.tree_budget, spec_opts.draft_min_prob, temp, spec_opts.spec_tol, max_tokens,
+        },
+    );
+    if (draft_eng) |*de| {
+        const draft_disk_gib = @as(f64, @floatFromInt(de.hdr.total_file_bytes)) / (1024.0 * 1024.0 * 1024.0);
+        outPrint(
+            "Drafter  : {s} ({d:.2} bpw, {d:.2} GiB disk, {d}/{d}L res, {d:.1} MiB GPU) | Combined GPU={d:.1} MiB\n",
+            .{
+                pathBasename(spec_opts.draft_path.?), de.hdr.effectiveBpw(), draft_disk_gib, de.num_resident, de.hdr.cfg.num_layers, de.totalGpuMib(),
+                eng.totalGpuMib() + aux_gpu_sb,
+            },
+        );
+    }
+    if (mtp_head) |*mh| {
+        const mtp_disk_mib = @as(f64, @floatFromInt(mh.hdr.total_file_bytes)) / (1024.0 * 1024.0);
+        outPrint(
+            "MTP Head : {s} ({d:.2} bpw, {d:.1} MiB disk, {s}, pos_off={d}, {d:.1} MiB GPU) | Combined GPU={d:.1} MiB\n",
+            .{
+                pathBasename(spec_opts.mtp_path.?), mh.hdr.effectiveBpw(), mtp_disk_mib,
+                if (spec_sess != null) "Dual-Stage Anchor d1/d2" else "1L Full-Attn",
+                mh.rope_pos_offset, mh.gpu_mib, eng.totalGpuMib() + aux_gpu_sb,
+            },
+        );
+    }
+    outPrint(
+        "Config   : K={d}, branches={d} (fork_p={d:.2}, budget={d}), min_p={d:.2}, temp={d:.2}, tol={d:.2}, max_tokens={d}\n\n",
+        .{
+            spec_opts.draft_k, spec_opts.tree_branches, spec_opts.fork_prob, spec_opts.tree_budget, spec_opts.draft_min_prob, temp, spec_opts.spec_tol, max_tokens,
         },
     );
 
@@ -693,6 +815,9 @@ fn runSpecBench(
     var tot_alt_hits: usize = 0;
     var tot_alt_resc: usize = 0;
     var tot_tol_acc: usize = 0;
+    var tot_waves: usize = 0;
+    var tot_d1_top1: usize = 0;
+    var tot_d1_tree: usize = 0;
 
     outPrint("{s:<10} | {s:>6} | {s:>8} | {s:>8} | {s:>7} | {s:>9} | {s:>7} | {s:>7} | {s:>7} | {s:>7}\n", .{
         "Domain", "Toks", "TTFT_ms", "tok/s", "Acc%", "Tok/Sweep", "Draft_s", "Ver_s", "IO_s", "GPU_s",
@@ -700,7 +825,7 @@ fn runSpecBench(
     outPrint("-----------+--------+----------+----------+---------+-----------+---------+---------+---------+--------\n", .{});
 
     for (domains) |dom| {
-        sess.resetState();
+        if (mtp_sess) |*ms| ms.resetState() else spec_sess.?.resetState();
         const msgs = [_]serve.ChatMessage{
             .{ .role = "system", .content = sys_txt },
             .{ .role = "user", .content = dom.prompt },
@@ -711,7 +836,10 @@ fn runSpecBench(
         defer alloc.free(prompt_ids);
 
         const t_pf0 = roster.monotonicNs();
-        const init_lg = try sess.prefill(prompt_ids, true);
+        const init_lg = if (mtp_sess) |*ms|
+            try ms.prefill(alloc, prompt_ids, true)
+        else
+            try spec_sess.?.prefill(prompt_ids, true);
         const pf_s = @as(f64, @floatFromInt(roster.monotonicNs() -| t_pf0)) / 1.0e9;
         tot_pf_toks += prompt_ids.len;
         tot_pf_s += pf_s;
@@ -737,7 +865,10 @@ fn runSpecBench(
         var cctx = CapCtx{ .a = alloc, .t = &tok, .buf = &sample_out, .cap = if (spec_opts.print_outputs) 8192 else 160 };
 
         const t0 = roster.monotonicNs();
-        const sr = try sess.generateFromLogits(alloc, init_lg, max_tokens, spec_opts.toSpecConfig(temp, seed), &cctx, CapCtx.cb);
+        const sr = if (mtp_sess) |*ms|
+            try ms.generateFromLogits(alloc, init_lg, max_tokens, spec_opts.toSpecConfig(temp, seed), &cctx, CapCtx.cb)
+        else
+            try spec_sess.?.generateFromLogits(alloc, init_lg, max_tokens, spec_opts.toSpecConfig(temp, seed), &cctx, CapCtx.cb);
         const dec_s = @as(f64, @floatFromInt(roster.monotonicNs() -| t0)) / 1.0e9;
         const tps = @as(f64, @floatFromInt(sr.emitted)) / @max(dec_s, 1.0e-6);
         const d_s = @as(f64, @floatFromInt(sr.stats.draft_ns)) / 1.0e9;
@@ -769,6 +900,9 @@ fn runSpecBench(
         tot_alt_hits += sr.stats.alt_branch_hits;
         tot_alt_resc += sr.stats.alt_branch_rescued;
         tot_tol_acc += sr.stats.tol_accepted;
+        tot_waves += sr.stats.draft_waves;
+        tot_d1_top1 += sr.stats.depth1_top1_hits;
+        tot_d1_tree += sr.stats.depth1_tree_hits;
     }
 
     const avg_pf_tps = @as(f64, @floatFromInt(tot_pf_toks)) / @max(tot_pf_s, 1.0e-6);
@@ -788,6 +922,14 @@ fn runSpecBench(
     outPrint("SSD I/O  : {d:.2} GB/s effective read | {d:.2} GiB/tok streamed | Rollback total {d:.1} ms", .{ ssd_gb_s, gib_per_tok, tot_rb_ms });
     if (spec_opts.tree_branches >= 2) {
         outPrint(" | Fork-Tree alt hits={d} (+{d} rescued toks)", .{ tot_alt_hits, tot_alt_resc });
+    }
+    if (tot_sweeps > 0) {
+        outPrint(" | waves={d} ({d:.1}/sw) | d1_top1={d:.1}% d1_tree={d:.1}%", .{
+            tot_waves,
+            @as(f64, @floatFromInt(tot_waves)) / @as(f64, @floatFromInt(tot_sweeps)),
+            @as(f64, @floatFromInt(tot_d1_top1)) * 100.0 / @as(f64, @floatFromInt(tot_sweeps)),
+            @as(f64, @floatFromInt(tot_d1_tree)) * 100.0 / @as(f64, @floatFromInt(tot_sweeps)),
+        });
     }
     if (spec_opts.spec_tol > 0.0) {
         outPrint(" | Bounded-KL tol_acc={d} (tol={d:.2})", .{ tot_tol_acc, spec_opts.spec_tol });
@@ -824,6 +966,19 @@ fn runChat(
         spec_sess = try q35.SpeculativeSession.init(&eng, &draft_eng.?, spec_opts.maxSpecB());
     }
 
+    var mtp_head: ?mtp_mod.MtpHead = null;
+    defer if (mtp_head) |*mh| mh.deinit();
+    var mtp_sess: ?mtp_mod.MtpSpeculativeSession = null;
+    if (spec_opts.mtp_path) |mp| {
+        mtp_head = try mtp_mod.MtpHead.open(alloc, &eng, mp, spec_opts.maxSpecB());
+        mtp_head.?.rope_pos_offset = spec_opts.mtp_pos_off;
+        if (spec_sess) |*ss| {
+            ss.attachMtpAnchor(mtp_head.?.asAnchor());
+        } else {
+            mtp_sess = try mtp_mod.MtpSpeculativeSession.init(&eng, &mtp_head.?, spec_opts.maxSpecB(), spec_opts.mtp_wave);
+        }
+    }
+
     const sys_owned: ?[]u8 = if (bare)
         null
     else if (system_override) |so|
@@ -851,6 +1006,13 @@ fn runChat(
             eng.totalGpuMib() + de.totalGpuMib(),
         });
     }
+    if (mtp_head) |*mh| {
+        const aux_c = (if (draft_eng) |de| de.totalGpuMib() else 0.0) + mh.gpu_mib;
+        outPrint("MTP Self-Drafter: {s} ({d:.1} MiB, {s}, K={d}, branches={d}, budget={d}) | Combined GPU={d:.1} MiB\n", .{
+            pathBasename(spec_opts.mtp_path.?), mh.gpu_mib, if (spec_sess != null) "Dual-Stage Anchor" else "1L Full-Attn", spec_opts.draft_k,
+            spec_opts.tree_branches, spec_opts.tree_budget, eng.totalGpuMib() + aux_c,
+        });
+    }
     outPrint("Commands: /think | /nothink | /clear | /stats | /quit\n\n", .{});
 
     while (true) {
@@ -865,6 +1027,7 @@ fn runChat(
         if (std.mem.eql(u8, trimmed, "/clear")) {
             eng.resetState();
             if (draft_eng) |*de| de.resetState();
+            if (mtp_head) |*mh| mh.resetState();
             started_sys = false;
             outPrint("[{d}L GDN+KV state cleared]\n\n", .{eng.hdr.cfg.num_layers});
             continue;
@@ -892,22 +1055,67 @@ fn runChat(
             defer alloc.free(sys_txt);
             const sys_ids = try tok.encode(alloc, sys_txt, null);
             defer alloc.free(sys_ids);
-            var hit_snap = false;
-            if (!no_snap) {
-                const snap_p = try std.fmt.allocPrint(alloc, "{s}.syskv", .{pack_path});
-                defer alloc.free(snap_p);
-                const r = try eng.loadPrefixState(snap_p, sys_ids);
-                if (r.hit) {
-                    hit_snap = true;
-                    outPrint("\x1b[2m[restored JNKV0001 {d} tok in {d:.1}ms]\x1b[0m\n", .{ r.tokens, r.elapsed_s * 1000.0 });
-                } else {
-                    _ = try eng.prefillTokens(sys_ids, false);
-                    _ = eng.savePrefixState(snap_p, sys_ids) catch |err| errPrint("[janus] syskv save warn: {s}\n", .{@errorName(err)});
-                    hit_snap = true;
+            if (mtp_head) |*mh| {
+                var hit_snap = false;
+                if (!no_snap) {
+                    const snap_p = try std.fmt.allocPrint(alloc, "{s}.syskv", .{pack_path});
+                    defer alloc.free(snap_p);
+                    const mtp_snap_p = try std.fmt.allocPrint(alloc, "{s}.syskv", .{spec_opts.mtp_path.?});
+                    defer alloc.free(mtp_snap_p);
+                    const rt = try eng.loadPrefixState(snap_p, sys_ids);
+                    const rm = if (rt.hit) try mh.loadPrefixState(mtp_snap_p, sys_ids) else q35.PrefixSnapResult{};
+                    if (rt.hit and rm.hit) {
+                        hit_snap = true;
+                        outPrint("\x1b[2m[restored JNKV0001+JNMS0001 {d} tok in {d:.1}ms]\x1b[0m\n", .{ rt.tokens, (rt.elapsed_s + rm.elapsed_s) * 1000.0 });
+                        if (draft_eng) |*de| {
+                            if (de.cur_pos != sys_ids.len) {
+                                de.resetState();
+                                _ = try de.prefillTokens(sys_ids, false);
+                            }
+                        }
+                    } else {
+                        if (spec_sess) |*ss| {
+                            ss.resetState();
+                            _ = try ss.prefill(sys_ids, false);
+                        } else {
+                            mtp_sess.?.resetState();
+                            _ = try mtp_sess.?.prefill(alloc, sys_ids, false);
+                        }
+                        _ = eng.savePrefixState(snap_p, sys_ids) catch |err| errPrint("[janus] syskv save warn: {s}\n", .{@errorName(err)});
+                        _ = mh.savePrefixState(mtp_snap_p, sys_ids) catch |err| errPrint("[janus] mtp syskv save warn: {s}\n", .{@errorName(err)});
+                        hit_snap = true;
+                    }
+                }
+                if (!hit_snap) {
+                    if (spec_sess) |*ss| {
+                        _ = try ss.prefill(sys_ids, false);
+                    } else {
+                        _ = try mtp_sess.?.prefill(alloc, sys_ids, false);
+                    }
+                }
+            } else {
+                var hit_snap = false;
+                if (!no_snap) {
+                    const snap_p = try std.fmt.allocPrint(alloc, "{s}.syskv", .{pack_path});
+                    defer alloc.free(snap_p);
+                    const r = try eng.loadPrefixState(snap_p, sys_ids);
+                    if (r.hit) {
+                        hit_snap = true;
+                        outPrint("\x1b[2m[restored JNKV0001 {d} tok in {d:.1}ms]\x1b[0m\n", .{ r.tokens, r.elapsed_s * 1000.0 });
+                    } else {
+                        _ = try eng.prefillTokens(sys_ids, false);
+                        _ = eng.savePrefixState(snap_p, sys_ids) catch |err| errPrint("[janus] syskv save warn: {s}\n", .{@errorName(err)});
+                        hit_snap = true;
+                    }
+                }
+                if (!hit_snap) _ = try eng.prefillTokens(sys_ids, false);
+                if (draft_eng) |*de| {
+                    if (de.cur_pos != sys_ids.len) {
+                        de.resetState();
+                        _ = try de.prefillTokens(sys_ids, false);
+                    }
                 }
             }
-            if (!hit_snap) _ = try eng.prefillTokens(sys_ids, false);
-            if (draft_eng) |*de| _ = try de.prefillTokens(sys_ids, false);
             started_sys = true;
         }
 
@@ -923,8 +1131,12 @@ fn runChat(
             continue;
         }
 
-        if (draft_eng) |*de| _ = try de.prefillTokens(turn_ids, false);
-        var logits = try eng.prefillTokens(turn_ids, true);
+        var logits = if (spec_sess) |*ss|
+            try ss.prefill(turn_ids, true)
+        else if (mtp_sess) |*ms|
+            try ms.prefill(alloc, turn_ids, true)
+        else
+            try eng.prefillTokens(turn_ids, true);
         const pf_s = @as(f64, @floatFromInt(roster.monotonicNs() -| t_pf0)) / 1.0e9;
         eng.resetStats();
 
@@ -933,7 +1145,7 @@ fn runChat(
         var in_think = think_on;
         if (in_think) outPrint("\x1b[2m[thinking] ", .{}) else outPrint("qwen27> ", .{});
 
-        if (spec_sess) |*sess| {
+        if (spec_sess != null or mtp_sess != null) {
             const ChatCtx = struct {
                 alloc: std.mem.Allocator,
                 tok: *hftok.HfTokenizer,
@@ -956,7 +1168,10 @@ fn runChat(
             };
             var cctx = ChatCtx{ .alloc = alloc, .tok = &tok, .in_think = in_think };
             const turn_seed = rng.random().int(u64);
-            const sr = try sess.generateFromLogits(alloc, logits, max_tokens, spec_opts.toSpecConfig(temp, turn_seed), &cctx, ChatCtx.cb);
+            const sr = if (mtp_sess) |*ms|
+                try ms.generateFromLogits(alloc, logits, max_tokens, spec_opts.toSpecConfig(temp, turn_seed), &cctx, ChatCtx.cb)
+            else
+                try spec_sess.?.generateFromLogits(alloc, logits, max_tokens, spec_opts.toSpecConfig(temp, turn_seed), &cctx, ChatCtx.cb);
             in_think = cctx.in_think;
             gen_count = sr.emitted;
             if (in_think) outPrint("\x1b[0m", .{});
@@ -967,7 +1182,12 @@ fn runChat(
             defer tail.deinit(alloc);
             if (sr.last_pending_tok) |pt| try tail.append(alloc, pt);
             try tail.appendSlice(alloc, close_ids);
-            if (eng.cur_pos + tail.items.len <= max_seq) _ = try sess.prefill(tail.items, false);
+            if (eng.cur_pos + tail.items.len <= max_seq) {
+                if (mtp_sess) |*ms|
+                    _ = try ms.prefill(alloc, tail.items, false)
+                else
+                    _ = try spec_sess.?.prefill(tail.items, false);
+            }
 
             const dec_s = @as(f64, @floatFromInt(roster.monotonicNs() -| t_dec0)) / 1.0e9;
             const tps = @as(f64, @floatFromInt(gen_count)) / @max(dec_s, 1.0e-6);
@@ -1039,6 +1259,19 @@ fn runServe(
         spec_sess = try q35.SpeculativeSession.init(&eng, &draft_eng.?, spec_opts.maxSpecB());
     }
 
+    var mtp_head: ?mtp_mod.MtpHead = null;
+    defer if (mtp_head) |*mh| mh.deinit();
+    var mtp_sess: ?mtp_mod.MtpSpeculativeSession = null;
+    if (spec_opts.mtp_path) |mp| {
+        mtp_head = try mtp_mod.MtpHead.open(alloc, &eng, mp, spec_opts.maxSpecB());
+        mtp_head.?.rope_pos_offset = spec_opts.mtp_pos_off;
+        if (spec_sess) |*ss| {
+            ss.attachMtpAnchor(mtp_head.?.asAnchor());
+        } else {
+            mtp_sess = try mtp_mod.MtpSpeculativeSession.init(&eng, &mtp_head.?, spec_opts.maxSpecB(), spec_opts.mtp_wave);
+        }
+    }
+
     const default_sys: ?[]u8 = if (bare)
         null
     else if (system_override) |so|
@@ -1064,10 +1297,11 @@ fn runServe(
     if (std.c.listen(lfd, 16) != 0) return error.SocketListenFailed;
 
     const model_id = pathBasename(pack_path);
-    const tot_gpu = eng.totalGpuMib() + (if (draft_eng) |de| de.totalGpuMib() else 0.0);
+    const aux_gpu = (if (draft_eng) |de| de.totalGpuMib() else 0.0) + (if (mtp_head) |mh| mh.gpu_mib else 0.0);
+    const tot_gpu = eng.totalGpuMib() + aux_gpu;
     outPrint(
-        "{s} JANUS SERVE | http://{s}:{d}/v1 | model={s} ({d:.2} bpw) | boot={d:.2}s | GPU={d:.1} MiB ({d}/{d}L resident) | spec={} | think={}\n",
-        .{ modelLabel(eng.hdr.cfg), host, port, model_id, eng.hdr.effectiveBpw(), eng.load_s, tot_gpu, eng.num_resident, eng.hdr.cfg.num_layers, spec_sess != null, default_think },
+        "{s} JANUS SERVE | http://{s}:{d}/v1 | model={s} ({d:.2} bpw) | boot={d:.2}s | GPU={d:.1} MiB ({d}/{d}L resident) | spec={} | mtp={} | think={}\n",
+        .{ modelLabel(eng.hdr.cfg), host, port, model_id, eng.hdr.effectiveBpw(), eng.load_s, tot_gpu, eng.num_resident, eng.hdr.cfg.num_layers, spec_sess != null or mtp_sess != null, mtp_head != null, default_think },
     );
 
     const Conn = struct {
@@ -1076,6 +1310,8 @@ fn runServe(
             cfd: std.c.fd_t,
             eng_p: *q35.Qwen35MetalEngine,
             sess_p: ?*q35.SpeculativeSession,
+            mtp_head_p: ?*mtp_mod.MtpHead,
+            mtp_p: ?*mtp_mod.MtpSpeculativeSession,
             spec_o: SpecCliOpts,
             tok_p: *hftok.HfTokenizer,
             pack_p: []const u8,
@@ -1104,11 +1340,12 @@ fn runServe(
                 return;
             }
             if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/health")) {
-                const draft_m: f64 = if (sess_p) |sp| sp.draft.totalGpuMib() else 0.0;
+                const aux_m: f64 = (if (sess_p) |sp| sp.draft.totalGpuMib() else 0.0) + (if (mtp_head_p) |mh| mh.gpu_mib else 0.0);
+                const has_spec = (sess_p != null or mtp_p != null);
                 const hb = try std.fmt.allocPrint(
                     a,
-                    "{{\"status\":\"ok\",\"harness\":\"janus\",\"model\":{f},\"arch\":\"qwen3_5_hybrid\",\"speculative\":{},\"tree_branches\":{d},\"tree_budget\":{d},\"spec_tol\":{d:.2},\"stream_lm_head\":{},\"eff_bpw\":{d:.2},\"gpu_mib\":{d:.1},\"resident_layers\":{d},\"num_layers\":{d},\"ctx\":{d}}}",
-                    .{ std.json.fmt(model_id_s, .{}), sess_p != null, if (sess_p != null) spec_o.tree_branches else @as(usize, 0), if (sess_p != null) spec_o.tree_budget else @as(usize, 0), spec_o.spec_tol, eng_p.stream_lm_head, eng_p.hdr.effectiveBpw(), eng_p.totalGpuMib() + draft_m, eng_p.num_resident, eng_p.hdr.cfg.num_layers, max_seq_u },
+                    "{{\"status\":\"ok\",\"harness\":\"janus\",\"model\":{f},\"arch\":\"qwen3_5_hybrid\",\"speculative\":{},\"mtp\":{},\"tree_branches\":{d},\"tree_budget\":{d},\"spec_tol\":{d:.2},\"stream_lm_head\":{},\"eff_bpw\":{d:.2},\"gpu_mib\":{d:.1},\"resident_layers\":{d},\"num_layers\":{d},\"ctx\":{d}}}",
+                    .{ std.json.fmt(model_id_s, .{}), has_spec, mtp_head_p != null, if (has_spec) spec_o.tree_branches else @as(usize, 0), if (has_spec) spec_o.tree_budget else @as(usize, 0), spec_o.spec_tol, eng_p.stream_lm_head, eng_p.hdr.effectiveBpw(), eng_p.totalGpuMib() + aux_m, eng_p.num_resident, eng_p.hdr.cfg.num_layers, max_seq_u },
                 );
                 defer a.free(hb);
                 headers_sent_p.* = true;
@@ -1185,23 +1422,53 @@ fn runServe(
                     const sys_ids = try tok_p.encode(a, sys_txt, null);
                     defer a.free(sys_ids);
                     if (sys_ids.len > 0 and prompt_ids.len > sys_ids.len and std.mem.eql(u32, prompt_ids[0..sys_ids.len], sys_ids)) {
-                        const r = try eng_p.loadPrefixState(snap_p, sys_ids);
-                        if (r.hit) {
-                            pf_start = sys_ids.len;
+                        if (mtp_head_p) |mh| {
+                            const mtp_snap_p = try std.fmt.allocPrint(a, "{s}.syskv", .{spec_o.mtp_path.?});
+                            defer a.free(mtp_snap_p);
+                            const rt = try eng_p.loadPrefixState(snap_p, sys_ids);
+                            const rm = if (rt.hit) try mh.loadPrefixState(mtp_snap_p, sys_ids) else q35.PrefixSnapResult{};
+                            if (rt.hit and rm.hit) {
+                                pf_start = sys_ids.len;
+                            } else {
+                                if (sess_p) |sp| {
+                                    sp.resetState();
+                                    _ = try sp.prefill(sys_ids, false);
+                                } else {
+                                    mtp_p.?.resetState();
+                                    _ = try mtp_p.?.prefill(a, sys_ids, false);
+                                }
+                                _ = eng_p.savePrefixState(snap_p, sys_ids) catch |err| errPrint("[janus serve] syskv warn: {s}\n", .{@errorName(err)});
+                                _ = mh.savePrefixState(mtp_snap_p, sys_ids) catch |err| errPrint("[janus serve] mtp syskv warn: {s}\n", .{@errorName(err)});
+                                pf_start = sys_ids.len;
+                            }
                         } else {
-                            eng_p.resetState();
-                            _ = try eng_p.prefillTokens(sys_ids, false);
-                            _ = eng_p.savePrefixState(snap_p, sys_ids) catch |err| errPrint("[janus serve] syskv warn: {s}\n", .{@errorName(err)});
-                            pf_start = sys_ids.len;
+                            const r = try eng_p.loadPrefixState(snap_p, sys_ids);
+                            if (r.hit) {
+                                pf_start = sys_ids.len;
+                            } else {
+                                eng_p.resetState();
+                                _ = try eng_p.prefillTokens(sys_ids, false);
+                                _ = eng_p.savePrefixState(snap_p, sys_ids) catch |err| errPrint("[janus serve] syskv warn: {s}\n", .{@errorName(err)});
+                                pf_start = sys_ids.len;
+                            }
                         }
                     }
                 }
-                if (pf_start == 0) eng_p.resetState();
-                if (sess_p) |sp| {
-                    sp.draft.resetState();
-                    _ = try sp.draft.prefillTokens(prompt_ids, false);
+                if (pf_start == 0) {
+                    eng_p.resetState();
+                    if (mtp_head_p) |mh| mh.resetState();
+                    if (sess_p) |sp| sp.draft.resetState();
                 }
-                var logits = try eng_p.prefillTokens(prompt_ids[pf_start..], true);
+                var logits = if (sess_p) |sp| blk: {
+                    if (pf_start > 0 and sp.draft.cur_pos != pf_start) {
+                        sp.draft.resetState();
+                        _ = try sp.draft.prefillTokens(prompt_ids[0..pf_start], false);
+                    }
+                    break :blk try sp.prefill(prompt_ids[pf_start..], true);
+                } else if (mtp_p) |mp|
+                    try mp.prefill(a, prompt_ids[pf_start..], true)
+                else
+                    try eng_p.prefillTokens(prompt_ids[pf_start..], true);
                 const pf_s = @as(f64, @floatFromInt(roster.monotonicNs() -| t_pf0)) / 1.0e9;
                 eng_p.resetStats();
 
@@ -1232,7 +1499,7 @@ fn runServe(
                 var stream_ok = true;
                 var spec_acc_pct: ?f64 = null;
 
-                if (sess_p) |sp| {
+                if (sess_p != null or mtp_p != null) {
                     const ServeCtx = struct {
                         a: std.mem.Allocator,
                         cfd: std.c.fd_t,
@@ -1292,7 +1559,10 @@ fn runServe(
                         .rid = rid, .created = created, .stream = creq.stream, .in_think = in_think,
                         .think_buf = &think_buf, .content_buf = &content_buf,
                     };
-                    const sr = try sp.generateFromLogits(a, logits, max_toks, spec_o.toSpecConfig(temp, creq.seed orelse 42), &sctx, ServeCtx.cb);
+                    const sr = if (mtp_p) |mp|
+                        try mp.generateFromLogits(a, logits, max_toks, spec_o.toSpecConfig(temp, creq.seed orelse 42), &sctx, ServeCtx.cb)
+                    else
+                        try sess_p.?.generateFromLogits(a, logits, max_toks, spec_o.toSpecConfig(temp, creq.seed orelse 42), &sctx, ServeCtx.cb);
                     gen_count = sr.emitted;
                     stream_ok = sctx.stream_ok;
                     if (sr.hit_eos) finish_reason = "stop";
@@ -1398,7 +1668,7 @@ fn runServe(
 
         var headers_sent = false;
         Conn.handle(
-            alloc, cfd, &eng, if (spec_sess) |*sp| sp else null, spec_opts, &tok, pack_path, model_id, default_sys,
+            alloc, cfd, &eng, if (spec_sess) |*sp| sp else null, if (mtp_head) |*mh| mh else null, if (mtp_sess) |*mp| mp else null, spec_opts, &tok, pack_path, model_id, default_sys,
             max_seq, default_max_tokens, default_temp, default_think, no_snap, &req_seq, &headers_sent,
         ) catch |err| {
             errPrint("[janus serve] request fault isolated: {s}\n", .{@errorName(err)});
@@ -1416,10 +1686,11 @@ fn printUsage() void {
             "  janus init       --config <config.json> --out <file.jns> [--preset q2_attn_q3|q2_had|q3_had|q4_had|q8|bf16]\n" ++
             "  janus pack-shard --pack <file.jns> --shard <shard.safetensors>\n" ++
             "  janus pack       --model <dir> --out <file.jns> [--preset q2_attn_q3]\n" ++
-            "  janus bench      [--pack <file.jns>] [--draft <drafter.jns>] [--tokenizer <tok.json>] [--verify-exact] [--max-tokens 64] [--temp 0.0] [--prompt <text>]\n" ++
-            "  janus spec-bench --draft <drafter.jns> [--pack <file.jns>] [--tokenizer <tok.json>] [--max-tokens 128] [--temp 0.0] [--print-outputs]\n" ++
-            "  janus chat       [--pack <file.jns>] [--draft <drafter.jns>] [--tokenizer <tok.json>] [--max-tokens 512] [--temp 0.0] [--think|--no-think]\n" ++
-            "  janus serve      [--pack <file.jns>] [--draft <drafter.jns>] [--tokenizer <tok.json>] [--host 127.0.0.1] [--port 8081]\n" ++
+            "  janus pack-mtp   --config <config.json> --shard <shard.safetensors> --out <file.jnsm> [--preset q4_had|q4_fc8|q3_had|q8|bf16]\n" ++
+            "  janus bench      [--pack <file.jns>] [--mtp <head.jnsm>] [--draft <drafter.jns>] [--tokenizer <tok.json>] [--verify-exact] [--max-tokens 64] [--temp 0.0] [--prompt <text>]\n" ++
+            "  janus spec-bench [--mtp <head.jnsm>] [--draft <drafter.jns>] [--pack <file.jns>] [--tokenizer <tok.json>] [--max-tokens 128] [--temp 0.0] [--print-outputs]\n" ++
+            "  janus chat       [--pack <file.jns>] [--mtp <head.jnsm>] [--draft <drafter.jns>] [--tokenizer <tok.json>] [--max-tokens 512] [--temp 0.0] [--think|--no-think]\n" ++
+            "  janus serve      [--pack <file.jns>] [--mtp <head.jnsm>] [--draft <drafter.jns>] [--tokenizer <tok.json>] [--host 127.0.0.1] [--port 8081]\n" ++
             "  janus --version\n",
         .{VERSION},
     );
@@ -1506,6 +1777,32 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "pack-mtp")) {
+        var cfg_p: ?[]const u8 = null;
+        var shard_p: ?[]const u8 = null;
+        var out_p: ?[]const u8 = null;
+        var preset: []const u8 = "q4_had";
+        while (args_it.next()) |a| {
+            if (std.mem.eql(u8, a, "--config")) cfg_p = args_it.next()
+            else if (std.mem.eql(u8, a, "--shard")) shard_p = args_it.next()
+            else if (std.mem.eql(u8, a, "--out")) out_p = args_it.next()
+            else if (std.mem.eql(u8, a, "--preset")) preset = args_it.next() orelse preset;
+        }
+        if (cfg_p == null or shard_p == null or out_p == null) {
+            errPrint("pack-mtp requires --config, --shard, and --out\n", .{});
+            return error.InvalidArguments;
+        }
+        const st_m = try mtp_mod.packMtpFromShard(alloc, cfg_p.?, shard_p.?, out_p.?, preset, true);
+        outPrint("[janus] Packed MTP {s} -> {s} in {d:.2}s | preset={s} | {d:.1} MiB ({d:.2} bpw) | tensors={d}/{d} ({s})\n", .{
+            pathBasename(shard_p.?), out_p.?, st_m.elapsed_s, preset,
+            @as(f64, @floatFromInt(st_m.total_bytes)) / (1024.0 * 1024.0),
+            st_m.effective_bpw, st_m.packed_tensors, st_m.expected_tensors,
+            if (st_m.complete) "100% COMPLETE" else "INCOMPLETE",
+        });
+        if (!st_m.complete) return error.IncompleteMtpFile;
+        return;
+    }
+
     const def_dir = try defaultModelDir(alloc);
     defer alloc.free(def_dir);
 
@@ -1544,6 +1841,9 @@ pub fn main(init: std.process.Init) !void {
         else if (std.mem.eql(u8, a, "--temp")) temp = try std.fmt.parseFloat(f32, args_it.next() orelse "0.0")
         else if (std.mem.eql(u8, a, "--seed")) seed = try std.fmt.parseInt(u64, args_it.next() orelse "42", 10)
         else if (std.mem.eql(u8, a, "--draft")) spec_opts.draft_path = args_it.next()
+        else if (std.mem.eql(u8, a, "--mtp")) spec_opts.mtp_path = args_it.next()
+        else if (std.mem.eql(u8, a, "--mtp-wave")) spec_opts.mtp_wave = try std.fmt.parseInt(usize, args_it.next() orelse "16", 10)
+        else if (std.mem.eql(u8, a, "--mtp-pos-off")) spec_opts.mtp_pos_off = try std.fmt.parseInt(u32, args_it.next() orelse "0", 10)
         else if (std.mem.eql(u8, a, "--draft-k")) spec_opts.draft_k = try std.fmt.parseInt(usize, args_it.next() orelse "32", 10)
         else if (std.mem.eql(u8, a, "--draft-min-prob")) spec_opts.draft_min_prob = try std.fmt.parseFloat(f32, args_it.next() orelse "0.04")
         else if (std.mem.eql(u8, a, "--tree-branches")) spec_opts.tree_branches = try std.fmt.parseInt(usize, args_it.next() orelse "6", 10)
@@ -1593,20 +1893,40 @@ pub fn main(init: std.process.Init) !void {
         errPrint("Invalid speculative args: require --draft-k >= 1, --tree-branches >= 1, and --tree-budget >= 2 when tree_branches >= 2\n", .{});
         return error.InvalidArguments;
     }
-    if (spec_opts.draft_path) |dp| {
+    if (spec_opts.draft_path != null and spec_opts.mtp_path != null) {
+        const dsz_mib: usize = @intCast(draftFileSizeBytes(alloc, spec_opts.draft_path.?) / (1024 * 1024));
+        const msz_mib: usize = @intCast(draftFileSizeBytes(alloc, spec_opts.mtp_path.?) / (1024 * 1024));
+        if (!draft_gpu_explicit) spec_opts.draft_gpu_mib = @max(@as(usize, 900), dsz_mib + 160);
+        if (!gpu_mib_explicit) {
+            const aux = (dsz_mib * 85 / 100) + msz_mib;
+            gpu_mib = if (aux < 1100) @max(@as(usize, 1200), 2260 - aux) else 1200;
+        }
+    } else if (spec_opts.draft_path) |dp| {
         const dsz = draftFileSizeBytes(alloc, dp);
+        const dsz_mib: usize = @intCast(dsz / (1024 * 1024));
         const is_4b_draft = (dsz > 1500 * 1024 * 1024);
-        const is_large_draft = (dsz > 800 * 1024 * 1024);
+        const is_large_draft = (dsz > 1100 * 1024 * 1024);
         if (is_4b_draft) {
             spec_opts.stream_lm_head = true;
             if (!draft_gpu_explicit) spec_opts.draft_gpu_mib = 2050;
             if (!gpu_mib_explicit) gpu_mib = 500; // 0/64 resident on 27B -> ~890 MiB target so combined stays <= 2.75 GiB!
         } else if (is_large_draft) {
             if (!draft_gpu_explicit) spec_opts.draft_gpu_mib = 1350;
-            if (!gpu_mib_explicit) gpu_mib = 1200; // resident lm_head + 0/64L res -> ~2.54 GiB combined zero-swap
+            if (!gpu_mib_explicit) gpu_mib = 1200; // resident lm_head + 0/64L res -> ~2.57 GiB combined zero-swap
         } else {
-            if (!draft_gpu_explicit) spec_opts.draft_gpu_mib = 700;
-            if (!gpu_mib_explicit) gpu_mib = 2000;
+            // Compact 2B (`q2_attn_q3` ~950 MiB disk / ~750 MiB GPU, or `q3_had` ~1065 MiB disk / ~865 MiB GPU) or 0.8B!
+            if (!draft_gpu_explicit) spec_opts.draft_gpu_mib = @max(@as(usize, 900), dsz_mib + 160);
+            if (!gpu_mib_explicit) {
+                const draft_gpu_est = dsz_mib * 82 / 100;
+                gpu_mib = if (draft_gpu_est < 1100) @max(@as(usize, 1200), 2260 - draft_gpu_est) else 1200;
+            }
+        }
+    } else if (spec_opts.mtp_path) |mp| {
+        const msz_mib: usize = @intCast(draftFileSizeBytes(alloc, mp) / (1024 * 1024));
+        if (!gpu_mib_explicit) {
+            // Keep Target + SpecVerifyBufs (~315 MiB) + MTP Head (~242 MiB at Q4_HAD) right at ~2.50 GiB zero-swap,
+            // pinning ~6/64 Target layers resident in the ~880 MiB freed by replacing the 2B drafter!
+            gpu_mib = if (msz_mib < 1040) @max(@as(usize, 1200), 2240 - msz_mib) else 1200;
         }
     }
 
@@ -1640,5 +1960,6 @@ test {
     _ = roster;
     _ = serve;
     _ = q35;
+    _ = mtp_mod;
     _ = q35.tree_spec;
 }

@@ -1388,7 +1388,7 @@ kernel void k_q35_attn_qk_prep_kvstore(
     device half* k_cache [[buffer(7)]],         // [max_seq, num_kv_heads, HD] (slice for this attn layer)
     device half* v_cache [[buffer(8)]],         // [max_seq, num_kv_heads, HD]
     constant uint4& dims0 [[buffer(9)]],        // { num_q_heads, num_kv_heads, HD, rotary_dim }
-    constant uint4& dims1 [[buffer(10)]],       // { pos0, bits(eps), bits(rope_theta), 0 }
+    constant uint4& dims1 [[buffer(10)]],       // { pos0, bits(eps), bits(rope_theta), rope_pos_offset }
     uint lid [[thread_index_in_threadgroup]],
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint2 tg_size [[threads_per_threadgroup]]
@@ -1400,6 +1400,7 @@ kernel void k_q35_attn_qk_prep_kvstore(
     const uint half_r = rdim >> 1;
     const uint b = tg_pos.y;
     const uint pos = dims1.x + b;
+    const uint rope_pos = pos + dims1.w;
     const float eps = as_type<float>(dims1.y);
     const float theta = as_type<float>(dims1.z);
 
@@ -1431,7 +1432,7 @@ kernel void k_q35_attn_qk_prep_kvstore(
         if (lid < rdim) {
             const uint pair_i = (lid < half_r) ? lid : (lid - half_r);
             const float inv_freq = pow(theta, -float(2u * pair_i) / float(rdim));
-            const float ang = float(pos) * inv_freq;
+            const float ang = float(rope_pos) * inv_freq;
             const float cs = cos(ang);
             const float sn = sin(ang);
             if (lid < half_r) {
@@ -1461,7 +1462,7 @@ kernel void k_q35_attn_qk_prep_kvstore(
         if (lid < rdim) {
             const uint pair_i = (lid < half_r) ? lid : (lid - half_r);
             const float inv_freq = pow(theta, -float(2u * pair_i) / float(rdim));
-            const float ang = float(pos) * inv_freq;
+            const float ang = float(rope_pos) * inv_freq;
             const float cs = cos(ang);
             const float sn = sin(ang);
             if (lid < half_r) {
@@ -2500,3 +2501,75 @@ kernel void k_q35_logits_topk_chunk(
         }
     }
 }
+
+// ============================================================================
+// 11. Batched MTP Pre-FC Fusion: cat([RMSNorm(e, w_e), RMSNorm(h, w_h)]) -> [B, 2*D]
+//     + optional fused Block-64 FWHT (valid since Block-64 FWHT is block-diagonal
+//     and D is a multiple of 64).
+//     `grid = (2, B)` (tg_pos.x == 0 => embed [0..D), 1 => hidden [D..2*D))
+//     `tg = (256, 1)`
+// ============================================================================
+[[max_total_threads_per_threadgroup(256)]]
+kernel void k_q35_mtp_fuse_norm_cat(
+    device const float* e_in [[buffer(0)]],
+    device const float* h_in [[buffer(1)]],
+    device const float* w_e [[buffer(2)]],
+    device const float* w_h [[buffer(3)]],
+    device float* out_cat [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]], // { D, bits(eps), do_fwht, 0 }
+    uint lid [[thread_index_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]
+) {
+    const uint d = dims.x;
+    const float eps = as_type<float>(dims.y);
+    const bool do_fwht = (dims.z != 0u);
+    const uint half_id = tg_pos.x;
+    const uint b = tg_pos.y;
+
+    device const float* xp = (half_id == 0u ? e_in : h_in) + uint64_t(b) * d;
+    device const float* wp = (half_id == 0u) ? w_e : w_h;
+    device float* op = out_cat + uint64_t(b) * (2u * d) + uint64_t(half_id) * d;
+
+    const uint sg_id = lid >> 5;
+    const uint lane = lid & 31u;
+
+    float sq = 0.0f;
+    for (uint i = lid; i < d; i += 256u) {
+        const float v = xp[i];
+        sq = fma(v, v, sq);
+    }
+    sq = simd_sum(sq);
+    threadgroup float s_red[8];
+    if (lane == 0u) s_red[sg_id] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_sq = (lane < 8u) ? s_red[lane] : 0.0f;
+    total_sq = simd_sum(total_sq);
+    const float inv_rms = rsqrt(total_sq / float(d) + eps);
+
+    if (!do_fwht) {
+        for (uint i = lid; i < d; i += 256u) {
+            op[i] = xp[i] * inv_rms * wp[i];
+        }
+    } else {
+        const uint n_blks = d >> 6;
+        for (uint blk = sg_id; blk < n_blks; blk += 8u) {
+            const uint base = blk * 64u;
+            const uint i0 = base + lane;
+            const uint i1 = base + lane + 32u;
+            float a = xp[i0] * inv_rms * wp[i0];
+            float bval = xp[i1] * inv_rms * wp[i1];
+            #pragma unroll
+            for (uint st = 0u; st < 5u; st++) {
+                const uint h = 1u << st;
+                const bool upper = (lane & h) != 0u;
+                const float pa = simd_shuffle_xor(a, ushort(h));
+                const float pb = simd_shuffle_xor(bval, ushort(h));
+                a = upper ? (pa - a) : (a + pa);
+                bval = upper ? (pb - bval) : (bval + pb);
+            }
+            op[i0] = (a + bval) * 0.125f;
+            op[i1] = (a - bval) * 0.125f;
+        }
+    }
+}
+

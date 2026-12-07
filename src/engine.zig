@@ -52,7 +52,7 @@ pub const TOK_IM_END: u32 = 248046;
 pub const TOK_THINK_START: u32 = 248068;
 pub const TOK_THINK_END: u32 = 248069;
 
-fn alignUpU64(v: u64, a: u64) !u64 {
+pub fn alignUpU64(v: u64, a: u64) !u64 {
     const t = std.math.add(u64, v, a - 1) catch return error.HeaderSizeOverflow;
     return t & ~(a - 1);
 }
@@ -397,14 +397,14 @@ pub const MatSlice = struct {
     sc_len: u64 = 0,
 };
 
-fn placeVec(cur: *u64, elems: u64) !u64 {
+pub fn placeVec(cur: *u64, elems: u64) !u64 {
     const off = try alignUpU64(cur.*, INTRA_ALIGN);
     const bytes = std.math.mul(u64, elems, 4) catch return error.HeaderSizeOverflow;
     cur.* = std.math.add(u64, off, bytes) catch return error.HeaderSizeOverflow;
     return off;
 }
 
-fn placeMat(cur: *u64, rows: u64, cols: u64, codec: roster.MatrixCodec) !MatSlice {
+pub fn placeMat(cur: *u64, rows: u64, cols: u64, codec: roster.MatrixCodec) !MatSlice {
     const d_off = try alignUpU64(cur.*, INTRA_ALIGN);
     const d_len = try matrixDataBytesU64(rows, cols, codec);
     var end = std.math.add(u64, d_off, d_len) catch return error.HeaderSizeOverflow;
@@ -902,7 +902,7 @@ pub fn dequantRowF32(
 // Universal Shard-Streaming Packer (BF16 / F16 / F32 / MLX Affine 4-bit)
 // ============================================================================
 
-const ResolvedMatrix = struct {
+pub const ResolvedMatrix = struct {
     weight: st.TensorInfo,
     mlx_scales: ?st.TensorInfo = null,
     mlx_biases: ?st.TensorInfo = null,
@@ -954,7 +954,7 @@ fn decodeMatrixRow(sf: *const st.SafetensorsFile, rm: ResolvedMatrix, row: usize
     for (out) |v| if (!std.math.isFinite(v)) return error.NonFiniteWeight;
 }
 
-fn findTensorAnyPrefix(sf: *const st.SafetensorsFile, suffix: []const u8) ?struct { ti: st.TensorInfo, key: []const u8 } {
+pub fn findTensorAnyPrefix(sf: *const st.SafetensorsFile, suffix: []const u8) ?struct { ti: st.TensorInfo, key: []const u8 } {
     const prefixes = [_][]const u8{
         "language_model.model.",
         "model.language_model.",
@@ -970,7 +970,7 @@ fn findTensorAnyPrefix(sf: *const st.SafetensorsFile, suffix: []const u8) ?struc
     return null;
 }
 
-fn resolveMatrixInShard(sf: *const st.SafetensorsFile, base_suffix: []const u8, exp_rows: usize, exp_cols: usize) !?ResolvedMatrix {
+pub fn resolveMatrixInShard(sf: *const st.SafetensorsFile, base_suffix: []const u8, exp_rows: usize, exp_cols: usize) !?ResolvedMatrix {
     var w_buf: [256]u8 = undefined;
     const w_sfx = try std.fmt.bufPrint(&w_buf, "{s}.weight", .{base_suffix});
     const found = findTensorAnyPrefix(sf, w_sfx) orelse return null;
@@ -997,7 +997,7 @@ fn resolveMatrixInShard(sf: *const st.SafetensorsFile, base_suffix: []const u8, 
     return .{ .weight = ti, .rows = exp_rows, .cols = exp_cols };
 }
 
-fn shardNeedsNormOffset(sf: *const st.SafetensorsFile) bool {
+pub fn shardNeedsNormOffset(sf: *const st.SafetensorsFile) bool {
     var has_mlx_marker = false;
     var has_hf_marker = false;
     for (sf.tensors) |t| {
@@ -1024,7 +1024,7 @@ fn shardNeedsNormOffset(sf: *const st.SafetensorsFile) bool {
     return has_hf_marker;
 }
 
-fn packVectorToFd(
+pub fn packVectorToFd(
     alloc: std.mem.Allocator,
     sf: *const st.SafetensorsFile,
     ti: st.TensorInfo,
@@ -1044,7 +1044,7 @@ fn packVectorToFd(
     try pwriteExact(fd, std.mem.sliceAsBytes(vals), file_off);
 }
 
-fn packMatrixToFd(
+pub fn packMatrixToFd(
     alloc: std.mem.Allocator,
     sf: *const st.SafetensorsFile,
     rm: ResolvedMatrix,
@@ -1652,6 +1652,7 @@ pub const Qwen35MetalEngine = struct {
     p_attn_qk_tree: mtl.Pipeline,
     p_attn_gqa_tree: mtl.Pipeline,
     p_logits_topk: mtl.Pipeline,
+    p_mtp_fuse: mtl.Pipeline,
 
     // Pinned shared weights (lm_head_data == null when stream_lm_head == true!)
     final_norm_buf: mtl.SharedBuffer,
@@ -1702,6 +1703,9 @@ pub const Qwen35MetalEngine = struct {
     logits_buf: mtl.SharedBuffer, // [V]
     embed_row_tmp: []u8,
     embed_sc_tmp: []u8,
+    embed_cache_toks: []u32,
+    embed_cache_data: []u8,
+    embed_cache_sc: []u8,
 
     // Telemetry
     load_s: f64 = 0.0,
@@ -1841,6 +1845,8 @@ pub const Qwen35MetalEngine = struct {
         errdefer p_attn_gqa_tree.deinit();
         var p_logits_topk = try ctx.createPipeline(lib, "k_q35_logits_topk_chunk");
         errdefer p_logits_topk.deinit();
+        var p_mtp_fuse = try ctx.createPipeline(lib, "k_q35_mtp_fuse_norm_cat");
+        errdefer p_mtp_fuse.deinit();
 
         const D: usize = cfg.hidden_size;
         const F: usize = cfg.intermediate_size;
@@ -2039,6 +2045,15 @@ pub const Qwen35MetalEngine = struct {
         const embed_sc_tmp = try alloc.alloc(u8, @max(emb_sc_b, 1));
         errdefer alloc.free(embed_sc_tmp);
 
+        const emb_slots: usize = 2048;
+        const embed_cache_toks = try alloc.alloc(u32, emb_slots);
+        errdefer alloc.free(embed_cache_toks);
+        @memset(embed_cache_toks, 0xFFFF_FFFF);
+        const embed_cache_data = try alloc.alloc(u8, emb_slots * emb_row_b);
+        errdefer alloc.free(embed_cache_data);
+        const embed_cache_sc = try alloc.alloc(u8, @max(emb_slots * emb_sc_b, 1));
+        errdefer alloc.free(embed_cache_sc);
+
         const load_s = @as(f64, @floatFromInt(roster.monotonicNs() -| t0)) / 1.0e9;
         const pp_bytes: u64 = if (need_pp) 2 * slot_bytes_u64 else 0;
         const mib: f64 = 1024.0 * 1024.0;
@@ -2089,6 +2104,7 @@ pub const Qwen35MetalEngine = struct {
             .p_attn_qk_tree = p_attn_qk_tree,
             .p_attn_gqa_tree = p_attn_gqa_tree,
             .p_logits_topk = p_logits_topk,
+            .p_mtp_fuse = p_mtp_fuse,
             .final_norm_buf = final_norm_buf,
             .lm_head_data = lm_head_data,
             .lm_head_sc = lm_head_sc,
@@ -2124,6 +2140,9 @@ pub const Qwen35MetalEngine = struct {
             .logits_buf = logits_buf,
             .embed_row_tmp = embed_row_tmp,
             .embed_sc_tmp = embed_sc_tmp,
+            .embed_cache_toks = embed_cache_toks,
+            .embed_cache_data = embed_cache_data,
+            .embed_cache_sc = embed_cache_sc,
             .load_s = load_s,
             .fixed_mib = @as(f64, @floatFromInt(fixed_w_bytes + scratch_bytes + pp_bytes)) / mib,
             .resident_mib = @as(f64, @floatFromInt(res_bytes_acc)) / mib,
@@ -2139,6 +2158,9 @@ pub const Qwen35MetalEngine = struct {
         if (self.ping_pong[1]) |*b| b.deinit();
         for (self.resident_layers) |*b| b.deinit();
         self.alloc.free(self.resident_layers);
+        self.alloc.free(self.embed_cache_sc);
+        self.alloc.free(self.embed_cache_data);
+        self.alloc.free(self.embed_cache_toks);
         self.alloc.free(self.embed_row_tmp);
         self.alloc.free(self.embed_sc_tmp);
 
@@ -2173,6 +2195,7 @@ pub const Qwen35MetalEngine = struct {
         if (self.lm_head_data) |*b| b.deinit();
         self.final_norm_buf.deinit();
 
+        self.p_mtp_fuse.deinit();
         self.p_logits_topk.deinit();
         self.p_attn_gqa_tree.deinit();
         self.p_attn_qk_tree.deinit();
@@ -2623,7 +2646,7 @@ pub const Qwen35MetalEngine = struct {
                 self.dispatchResidAdd(enc, self.x_resid.buf, self.delta_buf.buf, @intCast(D), 1);
             }
         }
-        self.encodeFinalLogits(enc, 1);
+        self.encodeFinalLogits(enc, 1, false);
         mtl.msgSel(void, enc, mtl.sels.endEncoding, .{});
         try self.submitAndWait(cb);
         const lg: [*]const f32 = @ptrCast(@alignCast(self.logits_buf.bytes.ptr));
@@ -2854,23 +2877,29 @@ pub const Qwen35MetalEngine = struct {
         return sum_ptr[0..W];
     }
 
-    fn loadEmbedToken(self: *Qwen35MetalEngine, tok: u32, dst_f32: []f32) !void {
+    pub fn loadEmbedToken(self: *Qwen35MetalEngine, tok: u32, dst_f32: []f32) !void {
         if (tok >= self.hdr.cfg.vocab_size) return error.TokenOutOfRange;
         const D: usize = self.hdr.cfg.hidden_size;
         const row_d = self.embed_row_tmp.len;
-        const d_off = self.hdr.embed.data_off + @as(u64, tok) * @as(u64, row_d);
-        try preadExact(self.fd, self.embed_row_tmp, d_off);
-        self.bytes_read += row_d;
+        const has_sc = self.hdr.embed.sc_len > 0;
+        const row_s: usize = if (has_sc) self.embed_sc_tmp.len else 0;
+        const n_slots = self.embed_cache_toks.len;
+        const slot: usize = @intCast(((tok *% 2654435761) >> 21) & (n_slots - 1));
+        const d_sl = self.embed_cache_data[slot * row_d .. (slot + 1) * row_d];
+        const s_sl: []u8 = if (has_sc) self.embed_cache_sc[slot * row_s .. (slot + 1) * row_s] else self.embed_cache_sc[0..0];
 
-        var sc_slice: []const u8 = &.{};
-        if (self.hdr.embed.sc_len > 0) {
-            const row_s = self.embed_sc_tmp.len;
-            const s_off = self.hdr.embed.sc_off + @as(u64, tok) * @as(u64, row_s);
-            try preadExact(self.fd, self.embed_sc_tmp, s_off);
-            self.bytes_read += row_s;
-            sc_slice = self.embed_sc_tmp;
+        if (self.embed_cache_toks[slot] != tok) {
+            const d_off = self.hdr.embed.data_off + @as(u64, tok) * @as(u64, row_d);
+            try preadExact(self.fd, d_sl, d_off);
+            self.bytes_read += row_d;
+            if (has_sc) {
+                const s_off = self.hdr.embed.sc_off + @as(u64, tok) * @as(u64, row_s);
+                try preadExact(self.fd, s_sl, s_off);
+                self.bytes_read += row_s;
+            }
+            self.embed_cache_toks[slot] = tok;
         }
-        try dequantRowF32(self.hdr.codecs.embed, D, self.embed_row_tmp, sc_slice, dst_f32);
+        try dequantRowF32(self.hdr.codecs.embed, D, d_sl, s_sl, dst_f32);
     }
 
     pub fn startFirstLayerPrefetch(self: *Qwen35MetalEngine) void {
@@ -2900,7 +2929,7 @@ pub const Qwen35MetalEngine = struct {
         }
     }
 
-    fn dispatchMatVec(
+    pub fn dispatchMatVec(
         self: *const Qwen35MetalEngine,
         enc: mtl.Id,
         codec: roster.MatrixCodec,
@@ -2914,14 +2943,33 @@ pub const Qwen35MetalEngine = struct {
         out_dim: u32,
         B: usize,
     ) void {
-        self.dispatchMatVecOutOff(enc, codec, x_buf, w_buf, w_data_off, w_sc_buf, w_sc_off, out_buf, 0, in_dim, out_dim, B);
+        self.dispatchMatVecXOff(enc, codec, x_buf, 0, w_buf, w_data_off, w_sc_buf, w_sc_off, out_buf, 0, in_dim, out_dim, B);
     }
 
-    fn dispatchMatVecOutOff(
+    pub fn dispatchMatVecOutOff(
         self: *const Qwen35MetalEngine,
         enc: mtl.Id,
         codec: roster.MatrixCodec,
         x_buf: mtl.Id,
+        w_buf: mtl.Id,
+        w_data_off: usize,
+        w_sc_buf: mtl.Id,
+        w_sc_off: usize,
+        out_buf: mtl.Id,
+        out_elem_off: u32,
+        in_dim: u32,
+        out_dim: u32,
+        B: usize,
+    ) void {
+        self.dispatchMatVecXOff(enc, codec, x_buf, 0, w_buf, w_data_off, w_sc_buf, w_sc_off, out_buf, out_elem_off, in_dim, out_dim, B);
+    }
+
+    pub fn dispatchMatVecXOff(
+        self: *const Qwen35MetalEngine,
+        enc: mtl.Id,
+        codec: roster.MatrixCodec,
+        x_buf: mtl.Id,
+        x_byte_off: usize,
         w_buf: mtl.Id,
         w_data_off: usize,
         w_sc_buf: mtl.Id,
@@ -2949,7 +2997,7 @@ pub const Qwen35MetalEngine = struct {
                 .q2_had => self.p_mma_q2.pso,
             };
             mtl.msgSel(void, enc, mtl.sels.setComputePipelineState, .{pso});
-            mtl.msgSel(void, enc, mtl.sels.setBuffer, .{ x_buf, @as(usize, 0), @as(usize, 0) });
+            mtl.msgSel(void, enc, mtl.sels.setBuffer, .{ x_buf, x_byte_off, @as(usize, 0) });
             mtl.msgSel(void, enc, mtl.sels.setBuffer, .{ w_buf, w_data_off, @as(usize, 1) });
             if (codec == .bf16) {
                 mtl.msgSel(void, enc, mtl.sels.setBuffer, .{ out_buf, @as(usize, 0), @as(usize, 2) });
@@ -2978,7 +3026,7 @@ pub const Qwen35MetalEngine = struct {
             else => 16,
         };
         mtl.msgSel(void, enc, mtl.sels.setComputePipelineState, .{pso});
-        mtl.msgSel(void, enc, mtl.sels.setBuffer, .{ x_buf, @as(usize, 0), @as(usize, 0) });
+        mtl.msgSel(void, enc, mtl.sels.setBuffer, .{ x_buf, x_byte_off, @as(usize, 0) });
         mtl.msgSel(void, enc, mtl.sels.setBuffer, .{ w_buf, w_data_off, @as(usize, 1) });
         if (codec == .bf16) {
             mtl.msgSel(void, enc, mtl.sels.setBuffer, .{ out_buf, @as(usize, 0), @as(usize, 2) });
@@ -2995,7 +3043,7 @@ pub const Qwen35MetalEngine = struct {
         });
     }
 
-    fn dispatchRmsNorm(
+    pub fn dispatchRmsNorm(
         self: *const Qwen35MetalEngine,
         enc: mtl.Id,
         x_buf: mtl.Id,
@@ -3021,7 +3069,7 @@ pub const Qwen35MetalEngine = struct {
         });
     }
 
-    fn dispatchFwht64(self: *const Qwen35MetalEngine, enc: mtl.Id, x_in: mtl.Id, x_out: mtl.Id, dim: u32, B: usize) void {
+    pub fn dispatchFwht64(self: *const Qwen35MetalEngine, enc: mtl.Id, x_in: mtl.Id, x_out: mtl.Id, dim: u32, B: usize) void {
         const dims = [4]u32{ dim, 0, 0, 0 };
         mtl.msgSel(void, enc, mtl.sels.setComputePipelineState, .{self.p_fwht64.pso});
         mtl.msgSel(void, enc, mtl.sels.setBuffer, .{ x_in, @as(usize, 0), @as(usize, 0) });
@@ -3035,7 +3083,7 @@ pub const Qwen35MetalEngine = struct {
         });
     }
 
-    fn dispatchResidAdd(self: *const Qwen35MetalEngine, enc: mtl.Id, x_buf: mtl.Id, d_buf: mtl.Id, dim: u32, B: usize) void {
+    pub fn dispatchResidAdd(self: *const Qwen35MetalEngine, enc: mtl.Id, x_buf: mtl.Id, d_buf: mtl.Id, dim: u32, B: usize) void {
         const dims = [4]u32{ dim, 0, 0, 0 };
         mtl.msgSel(void, enc, mtl.sels.setComputePipelineState, .{self.p_resid_add.pso});
         mtl.msgSel(void, enc, mtl.sels.setBuffer, .{ x_buf, @as(usize, 0), @as(usize, 0) });
@@ -3332,7 +3380,7 @@ pub const Qwen35MetalEngine = struct {
         }
     }
 
-    fn dispatchTopKChunk(
+    pub fn dispatchTopKChunk(
         self: *const Qwen35MetalEngine,
         enc: mtl.Id,
         B: usize,
@@ -3357,34 +3405,24 @@ pub const Qwen35MetalEngine = struct {
         });
     }
 
-    fn encodeFinalLogits(self: *const Qwen35MetalEngine, enc: mtl.Id, B: usize) void {
+    /// Projects row `row_idx` of `self.x_norm`/`self.x_rot` through pinned `lm_head` into `self.logits_buf`.
+    pub fn encodeLmHeadRowOnCurrentNorm(self: *const Qwen35MetalEngine, enc: mtl.Id, row_idx: usize) void {
         const cfg = self.hdr.cfg;
         const D = cfg.hidden_size;
         const lm_had = self.hdr.codecs.lm_head.usesHadamard();
-        self.encodeFinalNormForLmHead(enc, B, true);
         const lm_in = if (lm_had) self.x_rot.buf else self.x_norm.buf;
         const lm_d = self.lm_head_data.?.buf;
         const sc_buf = if (self.lm_head_sc) |sb| sb.buf else lm_d;
-        self.dispatchMatVec(enc, self.hdr.codecs.lm_head, lm_in, lm_d, 0, sc_buf, 0, self.logits_buf.buf, D, cfg.vocab_size, 1);
+        const x_byte_off = row_idx * @as(usize, D) * 4;
+        self.dispatchMatVecXOff(enc, self.hdr.codecs.lm_head, lm_in, x_byte_off, lm_d, 0, sc_buf, 0, self.logits_buf.buf, 0, D, cfg.vocab_size, 1);
     }
 
-    fn encodeFinalLogitsAll(self: *const Qwen35MetalEngine, enc: mtl.Id, B: usize) void {
-        const cfg = self.hdr.cfg;
-        const D = cfg.hidden_size;
-        const lm_had = self.hdr.codecs.lm_head.usesHadamard();
-        self.encodeFinalNormForLmHead(enc, B, false);
-        const lm_in = if (lm_had) self.x_rot.buf else self.x_norm.buf;
-        const lm_d = self.lm_head_data.?.buf;
-        const sc_buf = if (self.lm_head_sc) |sb| sb.buf else lm_d;
-        self.dispatchMatVec(enc, self.hdr.codecs.lm_head, lm_in, lm_d, 0, sc_buf, 0, self.spec_bufs.?.verify_logits.?.buf, D, cfg.vocab_size, B);
-    }
-
-    fn encodeFinalLogitsTopKPinned(self: *const Qwen35MetalEngine, enc: mtl.Id, B: usize, temp: f32, has_children: bool) void {
+    /// Projects all `B` rows of `self.x_norm`/`self.x_rot` through pinned `lm_head` into `spec_bufs.verify_summary[0..B]`.
+    pub fn encodeLmHeadTopKOnCurrentNorm(self: *const Qwen35MetalEngine, enc: mtl.Id, B: usize, temp: f32, has_children: bool) void {
         const cfg = self.hdr.cfg;
         const D = cfg.hidden_size;
         const V: usize = cfg.vocab_size;
         const lm_had = self.hdr.codecs.lm_head.usesHadamard();
-        self.encodeFinalNormForLmHead(enc, B, false);
         const lm_in = if (lm_had) self.x_rot.buf else self.x_norm.buf;
         const lm_d = self.lm_head_data.?.buf;
         const sc_buf = if (self.lm_head_sc) |sb| sb.buf else lm_d;
@@ -3411,6 +3449,32 @@ pub const Qwen35MetalEngine = struct {
             self.dispatchTopKChunk(enc, B, v0, v_len, temp, has_children);
             v0 += v_len;
         }
+    }
+
+    fn encodeFinalLogits(self: *const Qwen35MetalEngine, enc: mtl.Id, B: usize, capture_all_h: bool) void {
+        if (capture_all_h) {
+            self.encodeFinalNormForLmHead(enc, B, false);
+            self.encodeLmHeadRowOnCurrentNorm(enc, B - 1);
+            return;
+        }
+        self.encodeFinalNormForLmHead(enc, B, true);
+        self.encodeLmHeadRowOnCurrentNorm(enc, 0);
+    }
+
+    fn encodeFinalLogitsAll(self: *const Qwen35MetalEngine, enc: mtl.Id, B: usize) void {
+        const cfg = self.hdr.cfg;
+        const D = cfg.hidden_size;
+        const lm_had = self.hdr.codecs.lm_head.usesHadamard();
+        self.encodeFinalNormForLmHead(enc, B, false);
+        const lm_in = if (lm_had) self.x_rot.buf else self.x_norm.buf;
+        const lm_d = self.lm_head_data.?.buf;
+        const sc_buf = if (self.lm_head_sc) |sb| sb.buf else lm_d;
+        self.dispatchMatVec(enc, self.hdr.codecs.lm_head, lm_in, lm_d, 0, sc_buf, 0, self.spec_bufs.?.verify_logits.?.buf, D, cfg.vocab_size, B);
+    }
+
+    fn encodeFinalLogitsTopKPinned(self: *const Qwen35MetalEngine, enc: mtl.Id, B: usize, temp: f32, has_children: bool) void {
+        self.encodeFinalNormForLmHead(enc, B, false);
+        self.encodeLmHeadTopKOnCurrentNorm(enc, B, temp, has_children);
     }
 
     fn startLmHeadChunkPrefetch(
@@ -3445,6 +3509,7 @@ pub const Qwen35MetalEngine = struct {
         has_children: bool,
         first_slot: usize,
         first_already_started: bool,
+        last_row_byte_off: usize,
     ) !void {
         const cfg = self.hdr.cfg;
         const D = cfg.hidden_size;
@@ -3499,7 +3564,7 @@ pub const Qwen35MetalEngine = struct {
             switch (logits_mode) {
                 .none => {},
                 .last => {
-                    self.dispatchMatVecOutOff(enc, self.hdr.codecs.lm_head, lm_in, pp_buf, 0, pp_buf, sc_off_eff, self.logits_buf.buf, @intCast(v0), D, @intCast(v_len), 1);
+                    self.dispatchMatVecXOff(enc, self.hdr.codecs.lm_head, lm_in, last_row_byte_off, pp_buf, 0, pp_buf, sc_off_eff, self.logits_buf.buf, @intCast(v0), D, @intCast(v_len), 1);
                 },
                 .all_verify => {
                     if (v0 != 0 or v_len != V) return error.InvalidBatchSize;
@@ -3529,7 +3594,7 @@ pub const Qwen35MetalEngine = struct {
         }
     }
 
-    fn submitAndWait(self: *Qwen35MetalEngine, cb: mtl.Id) !void {
+    pub fn submitAndWait(self: *Qwen35MetalEngine, cb: mtl.Id) !void {
         const tg0 = roster.monotonicNs();
         mtl.msgSel(void, cb, mtl.sels.commit, .{});
         mtl.msgSel(void, cb, mtl.sels.waitUntilCompleted, .{});
@@ -3548,6 +3613,7 @@ pub const Qwen35MetalEngine = struct {
         tree: ?*const TreeSpec,
         summary_temp: f32,
         has_children: bool,
+        capture_all_h: bool,
     ) ![]const f32 {
         errdefer self.drainFirstLayerPrefetch();
         const B = tokens.len;
@@ -3593,18 +3659,21 @@ pub const Qwen35MetalEngine = struct {
             for (0..n_layers) |l| self.encodeLayer(enc, l, self.resident_layers[l].buf, B, pos0, capture_slot, tree);
             if (!self.stream_lm_head) {
                 switch (logits_mode) {
-                    .none => {},
-                    .last => self.encodeFinalLogits(enc, B),
+                    .none => if (capture_all_h) self.encodeFinalNormForLmHead(enc, B, false),
+                    .last => self.encodeFinalLogits(enc, B, capture_all_h),
                     .all_verify => self.encodeFinalLogitsAll(enc, B),
                     .topk_summary => self.encodeFinalLogitsTopKPinned(enc, B, summary_temp, has_children),
                 }
             } else if (logits_mode != .none) {
-                self.encodeFinalNormForLmHead(enc, B, logits_mode == .last);
+                self.encodeFinalNormForLmHead(enc, B, logits_mode == .last and !capture_all_h);
+            } else if (capture_all_h) {
+                self.encodeFinalNormForLmHead(enc, B, false);
             }
             mtl.msgSel(void, enc, mtl.sels.endEncoding, .{});
             try self.submitAndWait(cb);
             if (self.stream_lm_head and logits_mode != .none) {
-                try self.runStreamedLmHead(B, logits_mode, summary_temp, has_children, 0, false);
+                const last_off = if (logits_mode == .last and capture_all_h) (B - 1) * D * 4 else 0;
+                try self.runStreamedLmHead(B, logits_mode, summary_temp, has_children, 0, false, last_off);
             }
             self.cur_pos += B;
             if (logits_mode == .all_verify) {
@@ -3712,13 +3781,15 @@ pub const Qwen35MetalEngine = struct {
             if (!has_next) {
                 if (!self.stream_lm_head) {
                     switch (logits_mode) {
-                        .none => {},
-                        .last => self.encodeFinalLogits(enc, B),
+                        .none => if (capture_all_h) self.encodeFinalNormForLmHead(enc, B, false),
+                        .last => self.encodeFinalLogits(enc, B, capture_all_h),
                         .all_verify => self.encodeFinalLogitsAll(enc, B),
                         .topk_summary => self.encodeFinalLogitsTopKPinned(enc, B, summary_temp, has_children),
                     }
                 } else if (logits_mode != .none) {
-                    self.encodeFinalNormForLmHead(enc, B, logits_mode == .last);
+                    self.encodeFinalNormForLmHead(enc, B, logits_mode == .last and !capture_all_h);
+                } else if (capture_all_h) {
+                    self.encodeFinalNormForLmHead(enc, B, false);
                 }
             }
             mtl.msgSel(void, enc, mtl.sels.endEncoding, .{});
@@ -3737,7 +3808,8 @@ pub const Qwen35MetalEngine = struct {
 
         if (self.stream_lm_head and logits_mode != .none) {
             pf_inflight = false; // ownership transferred to runStreamedLmHead
-            try self.runStreamedLmHead(B, logits_mode, summary_temp, has_children, lm_first_slot, lm_first_started);
+            const last_off = if (logits_mode == .last and capture_all_h) (B - 1) * D * 4 else 0;
+            try self.runStreamedLmHead(B, logits_mode, summary_temp, has_children, lm_first_slot, lm_first_started, last_off);
         }
 
         self.cur_pos += B;
@@ -3751,20 +3823,27 @@ pub const Qwen35MetalEngine = struct {
 
     /// Runs `1 <= tokens.len <= self.max_batch` tokens through all layers in a single NVMe sweep!
     pub fn stepBatch(self: *Qwen35MetalEngine, tokens: []const u32, compute_logits: bool) ![]const f32 {
-        return self.stepBatchInternal(tokens, if (compute_logits) .last else .none, null, null, 1.0, false);
+        return self.stepBatchInternal(tokens, if (compute_logits) .last else .none, null, null, 1.0, false, false);
+    }
+
+    /// Returns a read-only slice over the first `B` post-`final_norm` hidden vectors `[B * D]` in `self.x_norm`.
+    pub fn lastNormHiddenSlice(self: *const Qwen35MetalEngine, B: usize) []const f32 {
+        const D: usize = self.hdr.cfg.hidden_size;
+        const ptr: [*]const f32 = @ptrCast(@alignCast(self.x_norm.bytes.ptr));
+        return ptr[0 .. B * D];
     }
 
     /// Single NVMe sweep speculative verify: snapshots GDN base state, runs `B = tokens.len` tokens,
     /// caches GDN projections for `<5 ms` Zero-NVMe rollback, and returns ALL `B * vocab_size` logits (small V)!
     pub fn stepBatchVerify(self: *Qwen35MetalEngine, tokens: []const u32) ![]const f32 {
         try self.captureBaseSnapshot();
-        return self.stepBatchInternal(tokens, .all_verify, 0, null, 1.0, false);
+        return self.stepBatchInternal(tokens, .all_verify, 0, null, 1.0, false, false);
     }
 
     /// Single NVMe sweep Arbitrary-Topology Tree verify returning full `[B, V]` logits (when `V <= lm_chunk_rows`).
     pub fn stepBatchVerifyTree(self: *Qwen35MetalEngine, tokens: []const u32, tree: *const TreeSpec) ![]const f32 {
         try self.captureBaseSnapshot();
-        return self.stepBatchInternal(tokens, .all_verify, 0, tree, 1.0, false);
+        return self.stepBatchInternal(tokens, .all_verify, 0, tree, 1.0, false, false);
     }
 
     /// Single NVMe sweep Arbitrary-Topology Tree verify (`B <= 128`, ANY `V`, pinned OR streamed `lm_head`):
@@ -3786,7 +3865,7 @@ pub const Qwen35MetalEngine = struct {
             for (0..B) |i| dst[i] = ct[i];
         }
         try self.captureBaseSnapshot();
-        _ = try self.stepBatchInternal(tokens, .topk_summary, 0, tree, temp, has_ch);
+        _ = try self.stepBatchInternal(tokens, .topk_summary, 0, tree, temp, has_ch, false);
         const sum_ptr: [*]const NodeLogitSummary = @ptrCast(@alignCast(sb.verify_summary.?.bytes.ptr));
         return sum_ptr[0..B];
     }
@@ -3808,14 +3887,14 @@ pub const Qwen35MetalEngine = struct {
             for (0..B) |i| dst[i] = ct[i];
         }
         try self.captureBaseSnapshot();
-        _ = try self.stepBatchInternal(tokens, .topk_summary, 0, null, temp, has_ch);
+        _ = try self.stepBatchInternal(tokens, .topk_summary, 0, null, temp, has_ch, false);
         const sum_ptr: [*]const NodeLogitSummary = @ptrCast(@alignCast(sb.verify_summary.?.bytes.ptr));
         return sum_ptr[0..B];
     }
 
     /// Single-token drafter step that captures GDN projections at `slot_idx` for exact drafter rollback.
     pub fn stepTokenCaptureSpec(self: *Qwen35MetalEngine, tok: u32, slot_idx: usize) ![]const f32 {
-        return self.stepBatchInternal(&[_]u32{tok}, .last, slot_idx, null, 1.0, false);
+        return self.stepBatchInternal(&[_]u32{tok}, .last, slot_idx, null, 1.0, false, false);
     }
 
     pub fn prefillTokens(self: *Qwen35MetalEngine, tokens: []const u32, compute_last_logits: bool) ![]const f32 {
@@ -3831,11 +3910,41 @@ pub const Qwen35MetalEngine = struct {
         return last_logits;
     }
 
+    /// Prefills `tokens` in `max_batch`-sized sweeps while capturing ALL post-`final_norm` hidden states into `h_out[tokens.len * D]`.
+    pub fn prefillTokensCaptureHidden(
+        self: *Qwen35MetalEngine,
+        tokens: []const u32,
+        h_out: []f32,
+        compute_last_logits: bool,
+    ) ![]const f32 {
+        if (tokens.len == 0) return error.EmptyPrompt;
+        const D: usize = self.hdr.cfg.hidden_size;
+        if (h_out.len != tokens.len * D) return error.InvalidBatchSize;
+        var off: usize = 0;
+        var last_logits: []const f32 = &.{};
+        while (off < tokens.len) {
+            const n = @min(self.max_batch, tokens.len - off);
+            const is_last = (off + n == tokens.len);
+            last_logits = try self.stepBatchInternal(
+                tokens[off .. off + n],
+                if (compute_last_logits and is_last) .last else .none,
+                null,
+                null,
+                1.0,
+                false,
+                true,
+            );
+            @memcpy(h_out[off * D .. (off + n) * D], self.lastNormHiddenSlice(n));
+            off += n;
+        }
+        return last_logits;
+    }
+
     pub fn stepToken(self: *Qwen35MetalEngine, tok: u32) ![]const f32 {
         return self.stepBatch(&[_]u32{tok}, true);
     }
 
-    fn hashTokenPrefix(tokens: []const u32) [32]u8 {
+    pub fn hashTokenPrefix(tokens: []const u32) [32]u8 {
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         var b4: [4]u8 = undefined;
         for (tokens) |t| {
@@ -4045,6 +4154,8 @@ pub const SpecStats = struct {
     alt_branch_rescued: usize = 0,
     tol_accepted: usize = 0,
     draft_waves: usize = 0,
+    depth1_top1_hits: usize = 0,
+    depth1_tree_hits: usize = 0,
     draft_ns: u64 = 0,
     verify_ns: u64 = 0,
     verify_io_ns: u64 = 0,
@@ -4071,10 +4182,19 @@ pub const SpecGenResult = struct {
     stats: SpecStats = .{},
 };
 
+pub const MtpAnchor = struct {
+    ctx: *anyopaque,
+    extend_fn: *const fn (ctx: *anyopaque, toks: []const u32, h_vecs: []const f32, want_top8: bool, temp: f32) anyerror!SpeculativeSession.Top8,
+    wave_d1_fn: *const fn (ctx: *anyopaque, d1_toks: []const u32, base_pos: usize, temp: f32, out_d2: *[8]SpeculativeSession.Top8) anyerror!void,
+    prev_h_fn: *const fn (ctx: *anyopaque) []f32,
+    set_has_prev_h_fn: *const fn (ctx: *anyopaque, v: bool) void,
+};
+
 pub const SpeculativeSession = struct {
     target: *Qwen35MetalEngine,
     draft: *Qwen35MetalEngine,
     max_spec_b: usize,
+    mtp_anchor: ?MtpAnchor = null,
 
     pub fn init(target: *Qwen35MetalEngine, draft: *Qwen35MetalEngine, max_spec_b: usize) !SpeculativeSession {
         if (target.hdr.cfg.vocab_size != draft.hdr.cfg.vocab_size) return error.VocabMismatch;
@@ -4084,17 +4204,90 @@ pub const SpeculativeSession = struct {
         return .{ .target = target, .draft = draft, .max_spec_b = max_spec_b };
     }
 
+    pub fn attachMtpAnchor(self: *SpeculativeSession, anchor: MtpAnchor) void {
+        self.mtp_anchor = anchor;
+    }
+
     pub fn resetState(self: *SpeculativeSession) void {
         self.target.resetState();
         self.draft.resetState();
+        if (self.mtp_anchor) |a| a.set_has_prev_h_fn(a.ctx, false);
     }
 
     pub fn prefill(self: *SpeculativeSession, tokens: []const u32, compute_target_logits: bool) ![]const f32 {
         _ = try self.draft.prefillTokens(tokens, false);
+        if (self.mtp_anchor) |a| {
+            const alloc = self.target.alloc;
+            const D: usize = self.target.hdr.cfg.hidden_size;
+            const h_buf = try alloc.alloc(f32, tokens.len * D);
+            defer alloc.free(h_buf);
+            const lg = try self.target.prefillTokensCaptureHidden(tokens, h_buf, compute_target_logits);
+            const prev_h = a.prev_h_fn(a.ctx);
+            if (self.target.cur_pos > tokens.len) {
+                const pair_h = try alloc.alloc(f32, tokens.len * D);
+                defer alloc.free(pair_h);
+                @memcpy(pair_h[0..D], prev_h);
+                if (tokens.len > 1) @memcpy(pair_h[D .. tokens.len * D], h_buf[0 .. (tokens.len - 1) * D]);
+                _ = try a.extend_fn(a.ctx, tokens, pair_h, false, 1.0);
+            } else if (tokens.len > 1) {
+                _ = try a.extend_fn(a.ctx, tokens[1..], h_buf[0 .. (tokens.len - 1) * D], false, 1.0);
+            }
+            @memcpy(prev_h, h_buf[(tokens.len - 1) * D .. tokens.len * D]);
+            a.set_has_prev_h_fn(a.ctx, true);
+            return lg;
+        }
         return try self.target.prefillTokens(tokens, compute_target_logits);
     }
 
-    fn argmaxWithTop1Prob(logits: []const f32, need_prob: bool) struct { id: u32, prob: f32 } {
+    pub fn blendTop8(primary: Top8, secondary: Top8, w_primary: f32) Top8 {
+        const w_sec: f32 = 1.0 - w_primary;
+        var ids: [16]u32 = undefined;
+        var probs: [16]f32 = undefined;
+        var n: usize = 0;
+        for (0..primary.count) |i| {
+            ids[n] = primary.ids[i];
+            probs[n] = primary.probs[i] * w_primary;
+            n += 1;
+        }
+        for (0..secondary.count) |j| {
+            const id = secondary.ids[j];
+            const add_p = secondary.probs[j] * w_sec;
+            var found = false;
+            for (0..n) |k| {
+                if (ids[k] == id) {
+                    probs[k] += add_p;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found and n < 16) {
+                ids[n] = id;
+                probs[n] = add_p;
+                n += 1;
+            }
+        }
+        for (1..n) |i| {
+            const ki = ids[i];
+            const kp = probs[i];
+            var j: usize = i;
+            while (j > 0 and probs[j - 1] < kp) : (j -= 1) {
+                ids[j] = ids[j - 1];
+                probs[j] = probs[j - 1];
+            }
+            ids[j] = ki;
+            probs[j] = kp;
+        }
+        var out = Top8{};
+        const keep = @min(n, 8);
+        for (0..keep) |k| {
+            out.ids[k] = ids[k];
+            out.probs[k] = probs[k];
+        }
+        out.count = keep;
+        return out;
+    }
+
+    pub fn argmaxWithTop1Prob(logits: []const f32, need_prob: bool) struct { id: u32, prob: f32 } {
         var best_id: usize = 0;
         var max_l: f32 = -std.math.inf(f32);
         for (logits, 0..) |v, i| {
@@ -4112,13 +4305,13 @@ pub const SpeculativeSession = struct {
         return .{ .id = @intCast(best_id), .prob = @floatCast(1.0 / @max(sum_e, 1.0)) };
     }
 
-    const Top8 = struct {
+    pub const Top8 = struct {
         ids: [8]u32 = @splat(0),
         probs: [8]f32 = @splat(0.0),
         count: usize = 0,
     };
 
-    fn top8SoftmaxProbs(logits: []const f32, temp: f32) Top8 {
+    pub fn top8SoftmaxProbs(logits: []const f32, temp: f32) Top8 {
         var ids: [8]u32 = @splat(0);
         var vals: [8]f32 = @splat(-std.math.inf(f32));
         for (logits, 0..) |v, i| {
@@ -4157,7 +4350,7 @@ pub const SpeculativeSession = struct {
         return out;
     }
 
-    fn top8FromSummary(sum: *const NodeLogitSummary, temp: f32) Top8 {
+    pub fn top8FromSummary(sum: *const NodeLogitSummary, temp: f32) Top8 {
         var out = Top8{};
         const max_l = sum.max_logit;
         if (!std.math.isFinite(max_l)) {
@@ -4183,12 +4376,12 @@ pub const SpeculativeSession = struct {
         return out;
     }
 
-    const SupportDist = struct {
+    pub const SupportDist = struct {
         ids: [LOGITS_TOPK]u32 = @splat(0),
         probs: [LOGITS_TOPK]f64 = @splat(0.0),
         count: usize = 0,
 
-        fn fromSummary(sum: *const NodeLogitSummary, temp: f32, top_p: f32, min_p: f32) SupportDist {
+        pub fn fromSummary(sum: *const NodeLogitSummary, temp: f32, top_p: f32, min_p: f32) SupportDist {
             var sd = SupportDist{};
             const max_l = sum.max_logit;
             if (!std.math.isFinite(max_l)) {
@@ -4230,7 +4423,7 @@ pub const SpeculativeSession = struct {
             return sd;
         }
 
-        fn probOf(self: *const SupportDist, tok: u32) f64 {
+        pub fn probOf(self: *const SupportDist, tok: u32) f64 {
             for (0..self.count) |k| {
                 if (self.ids[k] == tok) return self.probs[k];
             }
@@ -4438,6 +4631,15 @@ pub const SpeculativeSession = struct {
         var n_dp: usize = 1;
         var cur_tok: u32 = tok0;
 
+        const D: usize = t_cfg.hidden_size;
+        var mtp_pend_h: ?[]f32 = null;
+        defer if (mtp_pend_h) |buf| self.target.alloc.free(buf);
+        if (self.mtp_anchor) |a| {
+            const buf = try self.target.alloc.alloc(f32, MAX_PREFILL_BATCH * D);
+            @memcpy(buf[0..D], a.prev_h_fn(a.ctx));
+            mtp_pend_h = buf;
+        }
+
         while (res.emitted < max_tokens and self.target.cur_pos < eff_max_seq) {
             const pos0 = self.target.cur_pos;
             const rem_gen = max_tokens - res.emitted;
@@ -4446,6 +4648,9 @@ pub const SpeculativeSession = struct {
 
             if (budget < 2 or rem_gen == 1) {
                 const t_d0 = roster.monotonicNs();
+                if (self.mtp_anchor) |a| {
+                    if (n_dp > 0) _ = try a.extend_fn(a.ctx, draft_pending[0..n_dp], mtp_pend_h.?[0 .. n_dp * D], false, draft_temp);
+                }
                 {
                     var off: usize = 0;
                     while (off < n_dp) {
@@ -4461,7 +4666,12 @@ pub const SpeculativeSession = struct {
                 const io0 = self.target.io_ns;
                 const gpu0 = self.target.gpu_ns;
                 const br0 = self.target.bytes_read;
-                const t_lg = try self.target.stepToken(cur_tok);
+                const t_lg = if (self.mtp_anchor) |a| blk: {
+                    const h_one = a.prev_h_fn(a.ctx);
+                    const lg = try self.target.prefillTokensCaptureHidden(&[_]u32{cur_tok}, h_one, true);
+                    a.set_has_prev_h_fn(a.ctx, true);
+                    break :blk lg;
+                } else try self.target.stepToken(cur_tok);
                 res.stats.sweeps += 1;
                 res.stats.verify_ns += roster.monotonicNs() -| t_v0;
                 res.stats.verify_io_ns += self.target.io_ns -| io0;
@@ -4491,13 +4701,22 @@ pub const SpeculativeSession = struct {
                 }
                 cur_tok = next_tok;
                 draft_pending[0] = next_tok;
+                if (self.mtp_anchor) |a| @memcpy(mtp_pend_h.?[0..D], a.prev_h_fn(a.ctx));
                 n_dp = 1;
                 continue;
             }
 
-            // 1. Overlap Target's first streamed NVMe layer while building the Priority Tree on Drafter!
+            // 1. Overlap Target's first streamed NVMe layer while building the Priority Tree on Drafter (+ optional MTP Anchor)!
             self.target.startFirstLayerPrefetch();
             const t_d0 = roster.monotonicNs();
+
+            var mtp_d1_top8: ?Top8 = null;
+            var mtp_d1_toks: [8]u32 = @splat(0);
+            var mtp_d2_top8: [8]Top8 = @splat(.{});
+            var mtp_d2_cnt: usize = 0;
+            if (self.mtp_anchor) |a| {
+                mtp_d1_top8 = try a.extend_fn(a.ctx, draft_pending[0..n_dp], mtp_pend_h.?[0 .. n_dp * D], true, draft_temp);
+            }
 
             // Flush any pending accepted tokens onto `draft` (chunked safely by `draft.max_batch`!)
             var cur_lg: []const f32 = &.{};
@@ -4521,7 +4740,17 @@ pub const SpeculativeSession = struct {
 
             var cand_pool: [1024]TreeCand = undefined;
             var cand_len: usize = 0;
-            enqueueTop8(&cand_pool, &cand_len, 0, 0, 1.0, top8SoftmaxProbs(cur_lg, draft_temp), max_m, cfg.fork_prob, max_depth_cap);
+            const d2b_root = top8SoftmaxProbs(cur_lg, draft_temp);
+            const root_top8 = if (mtp_d1_top8) |mtk| blendTop8(mtk, d2b_root, 0.78) else d2b_root;
+            if (self.mtp_anchor) |a| {
+                if (max_depth_cap >= 2 and root_top8.count > 0) {
+                    const m_d2 = @min(max_m, root_top8.count);
+                    for (0..m_d2) |k| mtp_d1_toks[k] = root_top8.ids[k];
+                    try a.wave_d1_fn(a.ctx, mtp_d1_toks[0..m_d2], pos0, draft_temp, &mtp_d2_top8);
+                    mtp_d2_cnt = m_d2;
+                }
+            }
+            enqueueTop8(&cand_pool, &cand_len, 0, 0, 1.0, root_top8, max_m, if (self.mtp_anchor != null) @max(cfg.fork_prob, 0.92) else cfg.fork_prob, max_depth_cap);
 
             var last_exp: u8 = 0;
             const zero_recompute_draft = (self.draft.num_resident == self.draft.hdr.cfg.num_layers and !self.draft.stream_lm_head);
@@ -4660,7 +4889,16 @@ pub const SpeculativeSession = struct {
                             cur_lg = try self.draft.stepTreeDraftNode(w_tok[0], pos0 + 1, w_sl[0], w_dep[0], w_anc[0]);
                             last_exp = @intCast(w_u[0]);
                             res.stats.draft_waves += 1;
-                            enqueueTop8(&cand_pool, &cand_len, @intCast(w_u[0]), w_c[0].depth, w_c[0].cum_prob, top8SoftmaxProbs(cur_lg, draft_temp), max_m, cfg.fork_prob, max_depth_cap);
+                            var ch_top8 = top8SoftmaxProbs(cur_lg, draft_temp);
+                            if (mtp_d2_cnt > 0 and w_c[0].depth == 1) {
+                                for (0..mtp_d2_cnt) |k| {
+                                    if (mtp_d1_toks[k] == w_tok[0]) {
+                                        ch_top8 = blendTop8(mtp_d2_top8[k], ch_top8, 0.55);
+                                        break;
+                                    }
+                                }
+                            }
+                            enqueueTop8(&cand_pool, &cand_len, @intCast(w_u[0]), w_c[0].depth, w_c[0].cum_prob, ch_top8, max_m, cfg.fork_prob, max_depth_cap);
                         } else {
                             // Batched Multi-Node Wave Pass (`w_cnt >= 2`: MMA GEMM + minimal induced GDN subtree!)
                             const plan = try WaveGdnPlan.build(exp_parent_slot[0..next_exp_slot], next_exp_slot, w_sl[0..w_cnt]);
@@ -4676,13 +4914,22 @@ pub const SpeculativeSession = struct {
                             last_exp = 0xFF; // next linear step re-anchors once via <0.4ms rollbackGdnPathOnly
                             res.stats.draft_waves += 1;
                             for (0..w_cnt) |wi| {
+                                var ch_top8 = top8FromSummary(&w_sums[wi], draft_temp);
+                                if (mtp_d2_cnt > 0 and w_c[wi].depth == 1) {
+                                    for (0..mtp_d2_cnt) |k| {
+                                        if (mtp_d1_toks[k] == w_tok[wi]) {
+                                            ch_top8 = blendTop8(mtp_d2_top8[k], ch_top8, 0.55);
+                                            break;
+                                        }
+                                    }
+                                }
                                 enqueueTop8(
                                     &cand_pool,
                                     &cand_len,
                                     @intCast(w_u[wi]),
                                     w_c[wi].depth,
                                     w_c[wi].cum_prob,
-                                    top8FromSummary(&w_sums[wi], draft_temp),
+                                    ch_top8,
                                     max_m,
                                     cfg.fork_prob,
                                     max_depth_cap,
@@ -4809,6 +5056,10 @@ pub const SpeculativeSession = struct {
 
                     if (matched_c) |mc| {
                         const acc_tok = verify_toks[mc];
+                        if (win_len == 1) {
+                            res.stats.depth1_tree_hits += 1;
+                            if (tree.is_top1[mc]) res.stats.depth1_top1_hits += 1;
+                        }
                         if (used_tol) res.stats.tol_accepted += 1;
                         if (!tree.is_top1[mc]) {
                             res.stats.alt_branch_hits += 1;
@@ -4920,16 +5171,33 @@ pub const SpeculativeSession = struct {
                 }
             }
 
-            // 4. Zero-NVMe Arbitrary-Path Tree Rollback + KV Compaction + Drafter Sync
+            // 4. Zero-NVMe Arbitrary-Path Tree Rollback + KV Compaction + Drafter & MTP Sync
             const t_rb0 = roster.monotonicNs();
             const finishing = stop_hit or aborted or (res.emitted >= max_tokens);
             const keep_len: usize = if (finishing and !have_next) (win_len - 1) else win_len;
+            const t_h_all = self.target.lastNormHiddenSlice(n_nodes);
+            if (self.mtp_anchor) |a| {
+                if (keep_len > 0) {
+                    const last_nd: usize = win_nodes[keep_len - 1];
+                    @memcpy(a.prev_h_fn(a.ctx), t_h_all[last_nd * D .. (last_nd + 1) * D]);
+                    a.set_has_prev_h_fn(a.ctx, true);
+                }
+            }
             try self.target.rollbackSpecVerifyPath(pos0, win_nodes[0..keep_len]);
             try self.draft.rollbackSpecVerify(pos0 + 1, 0);
 
             if (finishing) {
                 if (keep_len > 1) {
-                    for (1..keep_len) |i| draft_pending[i - 1] = verify_toks[win_nodes[i]];
+                    for (1..keep_len) |i| {
+                        draft_pending[i - 1] = verify_toks[win_nodes[i]];
+                        if (mtp_pend_h) |mh| {
+                            const src_nd: usize = win_nodes[i - 1];
+                            @memcpy(mh[(i - 1) * D .. i * D], t_h_all[src_nd * D .. (src_nd + 1) * D]);
+                        }
+                    }
+                    if (self.mtp_anchor) |a| {
+                        _ = try a.extend_fn(a.ctx, draft_pending[0 .. keep_len - 1], mtp_pend_h.?[0 .. (keep_len - 1) * D], false, draft_temp);
+                    }
                     var off: usize = 0;
                     const tot_sync = keep_len - 1;
                     while (off < tot_sync) {
@@ -4949,9 +5217,17 @@ pub const SpeculativeSession = struct {
                 n_dp = 0;
                 for (1..keep_len) |i| {
                     draft_pending[n_dp] = verify_toks[win_nodes[i]];
+                    if (mtp_pend_h) |mh| {
+                        const src_nd: usize = win_nodes[i - 1];
+                        @memcpy(mh[n_dp * D .. (n_dp + 1) * D], t_h_all[src_nd * D .. (src_nd + 1) * D]);
+                    }
                     n_dp += 1;
                 }
                 draft_pending[n_dp] = next_tok;
+                if (mtp_pend_h) |mh| {
+                    const last_nd: usize = win_nodes[keep_len - 1];
+                    @memcpy(mh[n_dp * D .. (n_dp + 1) * D], t_h_all[last_nd * D .. (last_nd + 1) * D]);
+                }
                 n_dp += 1;
                 res.stats.rollback_ns += roster.monotonicNs() -| t_rb0;
                 cur_tok = next_tok;
@@ -6700,19 +6976,23 @@ test "QWEN35-SPEC-VERIFY-EXACT-PARITY: tied embeddings + Zero-NVMe GDN State Rep
                 const kl_got_lg = try small_target.stepToken(chunk_res.last_pending_tok.?);
                 try std.testing.expect(maxAbsDiff(kl_ref_lg, kl_got_lg) < 5.0e-4);
 
-                // Red-Team Regression #1: `enableSpecVerify(16, false)` (`logits_cap = 8`) MUST reject `B > 8`!
-                var capped_eng = try Qwen35MetalEngine.openWithOpts(alloc, d_pack, 256, 64, .{ .max_batch = 16 });
+                // Red-Team Regression #1: `enableSpecVerify(24, false)` (`logits_cap = MAX_DRAFT_WAVE`) MUST reject `B > MAX_DRAFT_WAVE`!
+                var capped_eng = try Qwen35MetalEngine.openWithOpts(alloc, d_pack, 256, 64, .{ .max_batch = 24 });
                 defer capped_eng.deinit();
-                try capped_eng.enableSpecVerify(16, false);
+                try capped_eng.enableSpecVerify(24, false);
                 _ = try capped_eng.prefillTokens(&prompt, false);
-                const nine_toks = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
-                const nine_parents = [_]u8{ 0xFF, 0, 1, 2, 3, 4, 5, 6, 7 };
-                var nine_dfs: [9]u32 = undefined;
-                const nine_ts = try TreeSpec.buildFromParents(&nine_toks, &nine_parents, null, &nine_dfs);
-                try std.testing.expectError(error.InvalidBatchSize, capped_eng.stepBatchVerifySummary(&nine_toks, null, 1.0));
-                try std.testing.expectError(error.InvalidBatchSize, capped_eng.stepBatchVerifyTreeSummary(&nine_dfs, &nine_ts, null, 1.0));
-                try std.testing.expectError(error.InvalidBatchSize, capped_eng.stepBatchVerify(&nine_toks));
-                try std.testing.expectError(error.InvalidBatchSize, capped_eng.stepBatchVerifyTree(&nine_dfs, &nine_ts));
+                var over_toks: [MAX_DRAFT_WAVE + 1]u32 = undefined;
+                var over_parents: [MAX_DRAFT_WAVE + 1]u8 = undefined;
+                for (0..MAX_DRAFT_WAVE + 1) |oi| {
+                    over_toks[oi] = @intCast(oi + 1);
+                    over_parents[oi] = if (oi == 0) 0xFF else @intCast(oi - 1);
+                }
+                var over_dfs: [MAX_DRAFT_WAVE + 1]u32 = undefined;
+                const over_ts = try TreeSpec.buildFromParents(&over_toks, &over_parents, null, &over_dfs);
+                try std.testing.expectError(error.InvalidBatchSize, capped_eng.stepBatchVerifySummary(&over_toks, null, 1.0));
+                try std.testing.expectError(error.InvalidBatchSize, capped_eng.stepBatchVerifyTreeSummary(&over_dfs, &over_ts, null, 1.0));
+                try std.testing.expectError(error.InvalidBatchSize, capped_eng.stepBatchVerify(&over_toks));
+                try std.testing.expectError(error.InvalidBatchSize, capped_eng.stepBatchVerifyTree(&over_dfs, &over_ts));
 
                 // Red-Team Regression #3: Linear `generateFromLogits` (`tree_branches = 1`) works with `draft.max_batch == 1`!
                 var b1_draft = try Qwen35MetalEngine.openWithOpts(alloc, d_pack, 256, 64, .{ .max_batch = 1 });
@@ -6732,4 +7012,8 @@ test "QWEN35-SPEC-VERIFY-EXACT-PARITY: tied embeddings + Zero-NVMe GDN State Rep
                 try std.testing.expectEqualSlices(u32, ref_toks[0..8], &b1_got);
             }
         }
+}
+
+test "MTP Apple Silicon Metal CPU-vs-GPU parity & bit-exact greedy speculation" {
+    try @import("mtp.zig").runMtpMetalParityTest(std.testing.allocator);
 }
